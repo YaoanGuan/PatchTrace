@@ -7,7 +7,6 @@ package decision
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 )
 
@@ -82,23 +81,10 @@ var knownTaskTypes = map[string]struct{}{
 	"fingerprint": {},
 }
 
-// Judgment infers the wire question type. A claim may override the point
-// default with Features["judgment"], e.g. a bool question at the completion
-// point.
+// Judgment returns the wire question type required by the claim's Point. It is
+// derived from the point only: caller-supplied Features must never be able to
+// change the judgment kind and weaken the option-set contract.
 func (c Claim) Judgment() Judgment {
-	if raw, ok := c.Features["judgment"]; ok {
-		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(raw))) {
-		case "bool", "noul", "yesno":
-			return JudgeBool
-		case "choice", "choose":
-			return JudgeChoice
-		case "rank", "ranking":
-			return JudgeRank
-		case "score":
-			return JudgeScore
-		}
-	}
-
 	switch c.Point {
 	case PointPlan:
 		return JudgeScore

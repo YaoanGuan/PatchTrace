@@ -3,6 +3,8 @@ package decision
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
 	"time"
 )
 
@@ -90,24 +92,35 @@ func findAnswer(answers []Answer, id string) (Answer, bool) {
 }
 
 func resultFromAnswer(claim Claim, judgment Judgment, answer Answer) (Result, error) {
+	if !validUnit(answer.Confidence) {
+		return Result{}, ErrUnavailable
+	}
+
 	switch judgment {
 	case JudgeBool:
+		// A noul answer must not smuggle a choice: Policy switches on a
+		// non-empty Choice first, so a contradictory choice could otherwise
+		// turn bool=false into an allow.
+		if strings.TrimSpace(answer.Choice) != "" {
+			return Result{}, ErrUnavailable
+		}
 		return Result{
 			Bool:       answer.Bool,
-			Choice:     answer.Choice,
 			Confidence: answer.Confidence,
 		}, nil
 
 	case JudgeChoice:
-		rank, probabilities := normalizeProbabilities(answer.Probabilities, claim.Options)
-		choice := answer.Choice
-		if choice == "" && len(rank) > 0 {
-			choice = rank[0]
-		}
-		if choice == "" {
+		// Never fabricate a choice from the probability ordering. An answer
+		// without an explicit, in-contract choice is unavailable.
+		if len(claim.Options) == 0 {
 			return Result{}, ErrUnavailable
 		}
-		if len(claim.Options) > 0 && !containsString(claim.Options, choice) {
+		choice := strings.TrimSpace(answer.Choice)
+		if choice == "" || !containsString(claim.Options, choice) {
+			return Result{}, ErrUnavailable
+		}
+		rank, probabilities := normalizeProbabilities(answer.Probabilities, claim.Options)
+		if len(answer.Probabilities) > 0 && !hasPositive(probabilities) {
 			return Result{}, ErrUnavailable
 		}
 		return Result{
@@ -118,21 +131,32 @@ func resultFromAnswer(claim Claim, judgment Judgment, answer Answer) (Result, er
 		}, nil
 
 	case JudgeRank:
-		if len(answer.Probabilities) == 0 {
+		if len(claim.Options) == 0 || len(answer.Probabilities) == 0 {
 			return Result{}, ErrUnavailable
 		}
 		rank, probabilities := normalizeProbabilities(answer.Probabilities, claim.Options)
 		if len(rank) == 0 {
 			return Result{}, ErrUnavailable
 		}
+		top := rank[0]
+		if probabilities[top] <= 0 || !containsString(claim.Options, top) {
+			return Result{}, ErrUnavailable
+		}
 		return Result{
-			Choice:        rank[0],
+			Choice:        top,
 			Rank:          rank,
 			Probabilities: probabilities,
 			Confidence:    answer.Confidence,
 		}, nil
 
 	case JudgeScore:
+		if math.IsNaN(answer.Score) || math.IsInf(answer.Score, 0) {
+			return Result{}, ErrUnavailable
+		}
+		min, max := claim.scoreRange()
+		if answer.Score < min || answer.Score > max {
+			return Result{}, ErrUnavailable
+		}
 		result := Result{
 			Score:      answer.Score,
 			Confidence: answer.Confidence,
@@ -143,6 +167,19 @@ func resultFromAnswer(claim Claim, judgment Judgment, answer Answer) (Result, er
 		return result, nil
 	}
 	return Result{}, ErrInvalid
+}
+
+func validUnit(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1
+}
+
+func hasPositive(probabilities map[string]float64) bool {
+	for _, value := range probabilities {
+		if value > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // planChoice maps a planner score to a routing choice. Low scores defer back to
