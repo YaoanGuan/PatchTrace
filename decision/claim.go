@@ -1,8 +1,10 @@
 // Package decision defines the judge-evaluate-verify (JEV) decision contract,
-// the remote JEV/Facader client, and the fail-closed threshold policy.
+// the remote JEV/Facader client, the fail-closed threshold policy, and the
+// SQLite claim audit store.
 //
 // The package is intentionally offline-testable: it depends only on the
-// standard library and never imports AIxVuln/Web or any Docker/LLM runtime.
+// standard library and the pure-Go SQLite driver, and never imports
+// AIxVuln/Web or any Docker/LLM runtime.
 package decision
 
 import (
