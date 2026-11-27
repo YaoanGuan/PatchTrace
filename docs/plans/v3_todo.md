@@ -5,21 +5,14 @@
 
 ## 0. 下一轮唯一动作
 
-**T1 Step 1：在 `decision/decider_test.go`、`decision/jev_test.go`、`decision/policy_test.go` 写失败测试。**
-
-先建三个空测试文件，只写测试名和断言，不写实现：
-- `TestPolicyBoolFalseFallsClosed`
-- `TestPolicyBoolTrueAllows`
-- `TestJevChoiceNoulScore`
-- `TestJevTimeoutFallsClosed`
-
-写完运行：
+**T5 Step 1：在 `reflex/runtime_test.go` 写 8 个失败测试（`go.mod` 先加 `github.com/dop251/goja`）。**
 
 ```bash
-go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
+GOPROXY=https://goproxy.cn go get github.com/dop251/goja
+go test ./reflex/ -run TestRuntime -v
 ```
 
-预期：`FAIL`（包不存在）。把原始输出贴到 §5 T1 证据块。
+预期：`FAIL`（`reflex` 包 / goja 符号未定义）。把原始输出贴到 §5 T5 证据块。`proxy.golang.org` 不通，只能用 `goproxy.cn`。
 
 > 执行纪律：本文件状态只认命令输出。没有「本轮跑过的命令 + 原始输出」，一律记 `未开始`。
 
@@ -41,7 +34,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 | T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 已验收 |
 | T2 | C0 | claim 落库 + 签名 | R2 | G1 | 已验收 |
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 已验收 |
-| T3 | C1 | 证据信封 | R3 | G2 | 未开始 |
+| T3 | C1 | 证据信封 | R3 | G2 | 已验收 |
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 未开始 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 未开始 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 未开始 |
@@ -66,7 +59,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 | 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 已验收 |
 | 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 已验收 |
 | 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 已验收 |
-| 4 | T3 | `go test ./evidence/ -v` | 未开始 |
+| 4 | T3 | `go test ./evidence/ -v` | 已验收 |
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 未开始 |
 | 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 未开始 |
 | 7 | T7 | `go test ./reflex/builtin/ -v` | 未开始 |
@@ -133,13 +126,13 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 
 ### T3 证据信封
 
-- [ ] `TestCaptureRecordsExitAndHash`、`TestCaptureRedactsSecrets`、`TestParseRoundTrips`、`TestParseRejectsMissingSandboxID`、`TestCaptureTruncatesLargeOutput`
-- [ ] 验红
-- [ ] `evidence/`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestCaptureRecordsExitAndHash`、`TestCaptureRedactsSecrets`、`TestParseRoundTrips`、`TestParseRejectsMissingSandboxID`、`TestCaptureTruncatesLargeOutput`
+- [x] 验红
+- [x] `evidence/`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./evidence/ -race -count=1` → PASS；提交 `9ffc762` + `79accb3`；review 1 Important（`DB_PASSWORD=`/`X-API-Key:` 漏脱敏）+ 1 重定级 Important（错误信息带未脱敏命令）已修，复审 Approved。裁定：`Capture` 显式带 `sandboxID`；`Encode` 用 ```aix-evidence 围栏；`OutputHash` 对「脱敏+截断后」的 `{exit_code,stdout,stderr}` 取 sha256。
 
 ### T5 goja 运行时
 
