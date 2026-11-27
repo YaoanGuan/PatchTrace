@@ -241,14 +241,8 @@ func TestPlanAllDeferredHandsToReasonOnce(t *testing.T) {
 	if decider.callCount() != 1 {
 		t.Fatalf("expected one judgment, got %d", decider.callCount())
 	}
-
-	// The unchanged all-deferred graph must not be re-judged or re-sent.
-	if dec, ok := mustPlan(t, d, p); ok {
-		t.Fatalf("a repeat tick on the same deferred state must be a no-op, got %+v", dec)
-	}
-	if decider.callCount() != 1 {
-		t.Fatalf("a repeat tick must not call JEV again, got %d judgments", decider.callCount())
-	}
+	// Planning itself is stateless: the deferral cache is only written by the
+	// scheduler after the hand-off started (see the tick tests below).
 }
 
 func TestPlanRepeatTickDoesNotRejudgeDeferred(t *testing.T) {
@@ -279,6 +273,113 @@ func TestPlanRepeatTickDoesNotRejudgeDeferred(t *testing.T) {
 	}
 	if decider.callCount() != 1 {
 		t.Fatalf("a repeat tick must not call JEV again, got %d judgments", decider.callCount())
+	}
+}
+
+func TestPlanRefusedStartClearsDeferral(t *testing.T) {
+	client, p := exploreGateFixture("")
+	client.projects = []graph.Project{p}
+	decider := &fakeDecider{result: decision.Result{Choice: "defer", Confidence: 0.95}}
+	d := New(Config{Decider: decider}, client, []worker.Driver{
+		newFakeDriver("reason", worker.TaskReason),
+	})
+
+	// Force the executor to refuse every start by marking it at capacity.
+	exec := NewExecutor(Config{MaxWorkers: 1}, client, d.registry, nil)
+	exec.mu.Lock()
+	exec.inFlight = 1
+	exec.mu.Unlock()
+	d.SetExecutor(exec)
+
+	for tick := 1; tick <= 2; tick++ {
+		decisions, err := d.tick(context.Background())
+		if err != nil {
+			t.Fatalf("tick %d returned error: %v", tick, err)
+		}
+		if len(decisions) != 0 {
+			t.Fatalf("tick %d: a refused start must not report a decision, got %+v", tick, decisions)
+		}
+	}
+	// The refused hand-off must not suppress later planning: the planner is
+	// consulted again on the next tick.
+	if decider.callCount() != 2 {
+		t.Fatalf("a refused start must be retried, got %d judgments", decider.callCount())
+	}
+}
+
+func TestPlanReasonErrorClearsDeferral(t *testing.T) {
+	client, p := exploreGateFixture("")
+	client.projects = []graph.Project{p}
+	decider := &fakeDecider{result: decision.Result{Choice: "defer", Confidence: 0.95}}
+	d := New(Config{Decider: decider}, client, []worker.Driver{
+		newFakeDriver("reason", worker.TaskReason),
+	})
+	exec := newExecutor(Config{}, client, d.registry, nil, executorDeps{
+		reason: func(context.Context, graphserver.Client, worker.Driver, graph.Project) error {
+			return errors.New("reason failed")
+		},
+	})
+	d.SetExecutor(exec)
+
+	decisions, err := d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("first tick returned error: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].TaskType != worker.TaskReason {
+		t.Fatalf("expected the initial intent_deferred Reason decision, got %+v", decisions)
+	}
+	d.Wait()
+
+	// The failed Reason task must clear the cache, so the next tick plans again
+	// instead of suppressing the state forever.
+	_, err = d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("second tick returned error: %v", err)
+	}
+	if decider.callCount() != 2 {
+		t.Fatalf("a failed Reason task must be retried, got %d judgments", decider.callCount())
+	}
+
+	// Once the worker is healthy again the retry actually dispatches.
+	d.registry.MarkHealthy("reason")
+	decisions, err = d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("third tick returned error: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].TaskType != worker.TaskReason {
+		t.Fatalf("expected a retried Reason decision, got %+v", decisions)
+	}
+}
+
+func TestPlanLeaseHeldDoesNotSuppressDeferral(t *testing.T) {
+	client, p := exploreGateFixture("")
+	p.Reason = &graph.ReasonLease{Worker: "other", Trigger: triggerNewFacts}
+	client.projects = []graph.Project{p}
+	decider := &fakeDecider{result: decision.Result{Choice: "defer", Confidence: 0.95}}
+	d := New(Config{Decider: decider}, client, []worker.Driver{
+		newFakeDriver("reason", worker.TaskReason),
+	})
+
+	decisions, err := d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("first tick returned error: %v", err)
+	}
+	if len(decisions) != 0 {
+		t.Fatalf("a held reason lease must not dispatch another Reason task, got %+v", decisions)
+	}
+
+	// The lease is released without a graph change: the deferred state was
+	// never handed off, so it must be planned again rather than suppressed.
+	client.projects[0].Reason = nil
+	decisions, err = d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("second tick returned error: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].TaskType != worker.TaskReason || decisions[0].Trigger != triggerIntentDeferred {
+		t.Fatalf("a freed lease must hand the deferred state to Reason, got %+v", decisions)
+	}
+	if decider.callCount() != 2 {
+		t.Fatalf("expected a re-plan after the lease freed, got %d judgments", decider.callCount())
 	}
 }
 
@@ -485,6 +586,22 @@ func TestDecisionNeverAutoAllowsHighRisk(t *testing.T) {
 			t.Fatalf("a high-risk deferral must hand back to Reason, got %+v", dec)
 		}
 	})
+}
+
+func TestDecisionBenignVerifyContentIsNotHighRisk(t *testing.T) {
+	// 验证 (verify) is a normal verification activity, not an exploit marker.
+	client, p := exploreGateFixtureWith("gap", "验证补丁是否生效")
+	decider := &fakeDecider{result: decision.Result{
+		Choice:     "accept",
+		Score:      0.95,
+		Confidence: 0.95,
+	}}
+	d := decisionDispatcher(t, client, Config{Decider: decider})
+
+	dec, ok := mustPlan(t, d, p)
+	if !ok || dec.TaskType != worker.TaskExplore || dec.IntentID != "i001" {
+		t.Fatalf("benign verify content must stay explorable, got ok=%v decision=%+v", ok, dec)
+	}
 }
 
 func contains(values []string, want string) bool {

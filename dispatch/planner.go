@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -123,20 +124,19 @@ func (d *Dispatcher) planProject(ctx context.Context, p graph.Project) (Decision
 			// spend another JEV call or another Reason task on it.
 			return Decision{}, stats, false, nil
 		}
-		var deferred []string
 		for _, intent := range stats.OpenIntentsList {
 			claim := d.planClaim(p, stats, intent)
 			if d.decideExplore(ctx, p, claim, intent) {
 				d.clearDeferral(p.ID)
 				return exploreDecision(p, intent), stats, true, nil
 			}
-			deferred = append(deferred, claim.Signature)
 		}
 
-		// Every open intent was deferred or reviewed. Remember this exact state
-		// first so repeat ticks neither re-judge nor re-dispatch it. Hand the
-		// state to Reason only when nobody else holds the reason lease.
-		d.rememberDeferral(p.ID, stats, deferred)
+		// Every open intent was deferred or reviewed. Hand the state to Reason
+		// only when nobody else holds the reason lease. The deferral state is not
+		// cached here: the dispatcher caches it only after the executor confirms
+		// the Reason task actually started, so a refused or failed start is
+		// retried rather than suppressed.
 		if reasonLeaseHeld(p) {
 			return Decision{}, stats, false, nil
 		}
@@ -239,20 +239,24 @@ func (d *Dispatcher) planClaim(p graph.Project, stats graphStats, intent openInt
 	}
 }
 
-// highRiskIntents types and content markers are a best-effort classification at
-// the plan point. Enforcement of dangerous actions stays with the binding and
-// guardrail points; here a high-risk intent is simply never auto-allowed.
+// high-risk intent types and content markers are a best-effort classification
+// at the plan point. Enforcement of dangerous actions stays with the binding
+// and guardrail points; here a high-risk intent is simply never auto-allowed.
 var highRiskIntentTypes = []string{"exploit_idea", "exploit", "poc", "attack"}
 
-var highRiskContentMarkers = []string{
-	"exploit", "poc", "attack",
-	"利用", "攻击", "验证",
-}
+// highRiskContentWord matches English exploit markers on word boundaries so
+// benign words such as "exploitation" or "pocket" do not trip the gate.
+var highRiskContentWord = regexp.MustCompile(`(?i)\b(exploit|poc|attack)\b`)
+
+// highRiskContentSubstrings are the Chinese exploit markers. They are matched
+// as substrings because CJK text has no whitespace word boundaries. Common
+// benign terms such as 验证 (verify) are deliberately not matched.
+var highRiskContentSubstrings = []string{"利用", "攻击"}
 
 // isHighRiskIntent reports whether an intent asks for an exploit-like action
 // that must always be reviewed rather than auto-allowed. Planner-generated
-// intents usually default to type "gap", so the normalized content is checked
-// as well; this is a heuristic, not a security boundary.
+// intents usually default to type "gap", so the content is checked as well;
+// this is a heuristic, not a security boundary.
 func isHighRiskIntent(intentType, content string) bool {
 	typ := strings.ToLower(strings.TrimSpace(intentType))
 	for _, marker := range highRiskIntentTypes {
@@ -260,9 +264,11 @@ func isHighRiskIntent(intentType, content string) bool {
 			return true
 		}
 	}
-	text := strings.ToLower(content)
-	for _, marker := range highRiskContentMarkers {
-		if strings.Contains(text, marker) {
+	if highRiskContentWord.MatchString(content) {
+		return true
+	}
+	for _, marker := range highRiskContentSubstrings {
+		if strings.Contains(content, marker) {
 			return true
 		}
 	}
@@ -325,13 +331,28 @@ func (d *Dispatcher) deferralUnchanged(projectID string, stats graphStats) bool 
 	return true
 }
 
-// rememberDeferral caches the state just handed to Reason.
-func (d *Dispatcher) rememberDeferral(projectID string, stats graphStats, signatures []string) {
+// deferralEpoch snapshots the invalidation counter. A caller captures it
+// before starting a Reason task and passes it to rememberDeferralAt so a
+// failure that clears the cache in the meantime is not overwritten.
+func (d *Dispatcher) deferralEpoch() uint64 {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	return d.deferredEpoch
+}
+
+// rememberDeferralAt caches the state just handed to Reason, but only when no
+// invalidation happened since epoch was captured. This is called after the
+// executor confirmed the task started; a refused start or an immediate failure
+// bumps the epoch and prevents a stale "already handed to Reason" marker.
+func (d *Dispatcher) rememberDeferralAt(projectID string, stats graphStats, signatures []string, epoch uint64) {
 	sorted := append([]string(nil), signatures...)
 	sort.Strings(sorted)
 
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
+	if d.deferredEpoch != epoch {
+		return
+	}
 	if d.deferredReason == nil {
 		d.deferredReason = make(map[string]deferredReasonState)
 	}
@@ -343,11 +364,13 @@ func (d *Dispatcher) rememberDeferral(projectID string, stats graphStats, signat
 }
 
 // clearDeferral drops the cached all-deferred state for a project, e.g. after an
-// intent was dispatched or the graph changed.
+// intent was dispatched, a task failed, or the graph changed. It also bumps the
+// epoch so an in-flight rememberDeferralAt cannot resurrect the stale state.
 func (d *Dispatcher) clearDeferral(projectID string) {
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 	delete(d.deferredReason, projectID)
+	d.deferredEpoch++
 }
 
 // openIntentSignatures returns the sorted plan signatures of every open

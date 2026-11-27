@@ -55,8 +55,11 @@ type Dispatcher struct {
 	lastReason map[string]lastReason
 	// deferredReason caches the exact all-deferred graph state already handed
 	// to Reason with trigger intent_deferred, so a repeat tick neither calls
-	// JEV nor starts another Reason task for unchanged work.
+	// JEV nor starts another Reason task for unchanged work. deferredEpoch is
+	// bumped on every invalidation so a late hand-off confirmation cannot
+	// resurrect state that a failed start or task just cleared.
 	deferredReason map[string]deferredReasonState
+	deferredEpoch  uint64
 
 	// bootstrapAttempts counts consecutive bootstrap starts per project.
 	// bootstrapCappedWarned makes the retry-cap warning fire once per attempt
@@ -132,7 +135,8 @@ func (d *Dispatcher) Close() error {
 
 // SetExecutor wires the execution layer. A nil executor restores plan-only
 // behaviour: tick returns decisions without running them. When the executor
-// has no success hook yet, the dispatcher installs its baseline recorder.
+// has no success/failure hook yet, the dispatcher installs its baseline and
+// deferral recorders.
 func (d *Dispatcher) SetExecutor(e *Executor) {
 	d.executorMu.Lock()
 	d.executor = e
@@ -142,12 +146,21 @@ func (d *Dispatcher) SetExecutor(e *Executor) {
 	}
 	if e.deps.onReasonSuccess == nil {
 		e.deps.onReasonSuccess = d.recordReasonSuccess
-		return
+	} else {
+		previous := e.deps.onReasonSuccess
+		e.deps.onReasonSuccess = func(p graph.Project, stats graphStats) {
+			previous(p, stats)
+			d.recordReasonSuccess(p, stats)
+		}
 	}
-	previous := e.deps.onReasonSuccess
-	e.deps.onReasonSuccess = func(p graph.Project, stats graphStats) {
-		previous(p, stats)
-		d.recordReasonSuccess(p, stats)
+	if e.deps.onReasonFailure == nil {
+		e.deps.onReasonFailure = d.recordReasonFailure
+	} else {
+		previous := e.deps.onReasonFailure
+		e.deps.onReasonFailure = func(p graph.Project, stats graphStats) {
+			previous(p, stats)
+			d.recordReasonFailure(p, stats)
+		}
 	}
 }
 
@@ -162,6 +175,14 @@ func (d *Dispatcher) recordReasonSuccess(p graph.Project, stats graphStats) {
 		HadOpen:   stats.OpenIntents > 0,
 	}
 	d.stateMu.Unlock()
+}
+
+// recordReasonFailure clears the intent_deferred cache after a Reason task was
+// not started or did not run to success (run error, dropped worker, lease-held
+// skip). The unchanged graph is then re-planned on the next tick instead of
+// being permanently suppressed.
+func (d *Dispatcher) recordReasonFailure(p graph.Project, _ graphStats) {
+	d.clearDeferral(p.ID)
 }
 
 // Run ticks the scheduler every Config.Interval until ctx is cancelled. A
@@ -233,19 +254,34 @@ func (d *Dispatcher) tick(ctx context.Context) ([]Decision, error) {
 				dec.stats = stats
 
 				executor := d.currentExecutor()
+				// Capture the deferral epoch before starting: a failure hook may
+				// clear the cache while Start's goroutine runs, and the hand-off
+				// must not be re-marked after that.
+				epoch := d.deferralEpoch()
 				started := true
 				if executor != nil {
 					started = executor.Start(ctx, dec, p)
 				}
 				if started {
 					decisions = append(decisions, dec)
+					// Only a confirmed start marks the all-deferred state as
+					// handed to Reason.
+					if dec.TaskType == worker.TaskReason && dec.Trigger == triggerIntentDeferred {
+						d.rememberDeferralAt(p.ID, stats, openIntentSignatures(stats), epoch)
+					}
 					if executor != nil && dec.TaskType == worker.TaskBootstrap {
 						d.bootstrapAttempts[p.ID]++
 					}
 					if dec.TaskType == worker.TaskReason {
 						plannedReason = true
 					}
+				} else {
+					// The executor refused the start (capacity); retry later.
+					d.clearDeferral(p.ID)
 				}
+			} else {
+				// No worker could be selected; the planned task never started.
+				d.clearDeferral(p.ID)
 			}
 		}
 

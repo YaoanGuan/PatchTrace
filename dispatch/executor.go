@@ -31,6 +31,10 @@ type executorDeps struct {
 	// dispatcher records the new situation baseline through it, so a skipped or
 	// failed reason never advances the trigger.
 	onReasonSuccess func(graph.Project, graphStats)
+	// onReasonFailure runs when a reason task is dropped, errors, or finds the
+	// reason lease held. The dispatcher clears its intent_deferred cache through
+	// it so an unstarted hand-off is retried on a later tick.
+	onReasonFailure func(graph.Project, graphStats)
 }
 
 func defaultExecutorDeps() executorDeps {
@@ -197,17 +201,20 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 
 	if e.registry == nil {
 		misc.Warn("dispatch", fmt.Sprintf("executor: no worker registry; dropping %s task for project %s", dec.TaskType, decisionProjectID(dec, p)), nil)
+		e.reportReasonFailure(dec, p)
 		return
 	}
 	driver, ok := e.registry.Find(dec.WorkerName)
 	if !ok {
 		misc.Warn("dispatch", fmt.Sprintf("executor: worker %q is no longer registered; dropping %s task for project %s",
 			dec.WorkerName, dec.TaskType, decisionProjectID(dec, p)), nil)
+		e.reportReasonFailure(dec, p)
 		return
 	}
 	if e.registry.IsUnhealthy(dec.WorkerName) {
 		misc.Warn("dispatch", fmt.Sprintf("executor: worker %q is unhealthy; dropping %s task for project %s",
 			dec.WorkerName, dec.TaskType, decisionProjectID(dec, p)), nil)
+		e.reportReasonFailure(dec, p)
 		return
 	}
 
@@ -222,7 +229,9 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 	if err != nil {
 		if errors.Is(err, tasks.ErrReasonLeaseHeld) {
 			// Another worker owns the reason lease. This is not a failure and
-			// must not advance the baseline or enter the worker cooldown.
+			// must not advance the baseline or enter the worker cooldown, but it
+			// did not hand the deferred state to Reason either.
+			e.reportReasonFailure(dec, p)
 			return
 		}
 		// A failed task (including one killed by its per-type timeout) makes the
@@ -231,11 +240,20 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 		e.registry.MarkUnhealthy(dec.WorkerName)
 		misc.Warn("dispatch", fmt.Sprintf("executor: %s task for project %s failed: %v",
 			dec.TaskType, decisionProjectID(dec, p), err), nil)
+		e.reportReasonFailure(dec, p)
 		return
 	}
 	e.registry.MarkHealthy(dec.WorkerName)
 	if dec.TaskType == worker.TaskReason && e.deps.onReasonSuccess != nil {
 		e.deps.onReasonSuccess(p, dec.stats)
+	}
+}
+
+// reportReasonFailure notifies the dispatcher that a reason task did not run to
+// success, so its intent_deferred cache is cleared and the state is retried.
+func (e *Executor) reportReasonFailure(dec Decision, p graph.Project) {
+	if dec.TaskType == worker.TaskReason && e.deps.onReasonFailure != nil {
+		e.deps.onReasonFailure(p, dec.stats)
 	}
 }
 
