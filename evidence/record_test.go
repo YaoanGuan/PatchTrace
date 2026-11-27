@@ -174,6 +174,62 @@ func TestCaptureRedactsSecrets(t *testing.T) {
 	}
 }
 
+// TestCaptureRedactsEnvStyleAndCredentialHeaders covers env-style secret keys
+// whose names are separated by '_' or '-', credential headers beyond the bare
+// Authorization header, and several secrets sharing one line.
+func TestCaptureRedactsEnvStyleAndCredentialHeaders(t *testing.T) {
+	stdout := strings.Join([]string{
+		"DB_PASSWORD=hunter2",
+		"MYSQL_PASSWORD=hunter3",
+		"MY_API_KEY=abc-123",
+		"my-api-key=abc-456",
+		"X-API-Key: header-key-1",
+		"Proxy-Authorization: Bearer proxy-secret",
+		"Cookie: session=cookieval; Authorization: Bearer shared-secret",
+		"--user=admin",
+		"The password must be strong.",
+	}, "\n")
+
+	rec, err := Capture(
+		context.Background(),
+		staticExec(stdout, "", 0),
+		"proj-1", "sbx-1", "env", "/work", time.Second,
+	)
+	if err != nil {
+		t.Fatalf("Capture() error = %v, want nil", err)
+	}
+
+	for _, secret := range []string{
+		"hunter2", "hunter3", "abc-123", "abc-456",
+		"header-key-1", "proxy-secret", "cookieval", "shared-secret",
+	} {
+		if strings.Contains(rec.Stdout, secret) {
+			t.Errorf("stdout leaked secret %q: %q", secret, rec.Stdout)
+		}
+	}
+	if !strings.Contains(rec.Stdout, "[REDACTED]") {
+		t.Errorf("stdout missing [REDACTED]: %q", rec.Stdout)
+	}
+
+	// Do not over-redact: an unrelated --key=value and prose mentioning
+	// "password" without a value marker must survive unchanged.
+	if !strings.Contains(rec.Stdout, "--user=admin") {
+		t.Errorf("stdout over-redacted --user=admin: %q", rec.Stdout)
+	}
+	if !strings.Contains(rec.Stdout, "The password must be strong.") {
+		t.Errorf("stdout over-redacted prose: %q", rec.Stdout)
+	}
+
+	// Both secrets on the shared Cookie/Authorization line must be reported.
+	want := []string{"Authorization", "Proxy-Authorization", "Cookie", "X-API-Key", "password", "api_key"}
+	if !equalStrings(rec.Redacted, want) {
+		t.Errorf("Redacted = %v, want %v", rec.Redacted, want)
+	}
+	if err := rec.Validate(); err != nil {
+		t.Errorf("Validate() error = %v, want nil", err)
+	}
+}
+
 // TestParseRoundTrips embeds an encoded record inside a human-readable Chinese
 // summary and requires it to parse back to an equal record.
 func TestParseRoundTrips(t *testing.T) {
@@ -295,18 +351,23 @@ func TestCaptureRejectsInvalidInput(t *testing.T) {
 }
 
 // TestCapturePropagatesExecError requires an exec failure to produce an error
-// and never a fabricated record.
+// and never a fabricated record. The returned error must not echo a secret
+// from the failing command, while errors.Is still reaches the underlying error.
 func TestCapturePropagatesExecError(t *testing.T) {
 	sentinel := errors.New("boom")
 	exec := func(context.Context, string, string, string, time.Duration) (string, string, int, error) {
 		return "", "", 0, sentinel
 	}
-	rec, err := Capture(context.Background(), exec, "proj-1", "sbx-1", "id", "/work", time.Second)
+	command := `curl -H "Authorization: Bearer leak-me" https://example.test`
+	rec, err := Capture(context.Background(), exec, "proj-1", "sbx-1", command, "/work", time.Second)
 	if err == nil {
 		t.Fatal("Capture() error = nil, want non-nil")
 	}
 	if !errors.Is(err, sentinel) {
 		t.Errorf("Capture() error = %v, want wrapped %v", err, sentinel)
+	}
+	if strings.Contains(err.Error(), "leak-me") {
+		t.Errorf("Capture() error leaked command secret: %v", err)
 	}
 	if !recordsEqual(rec, Record{}) {
 		t.Errorf("Capture() record = %+v, want zero record on exec error", rec)

@@ -42,7 +42,10 @@ func Capture(ctx context.Context, exec ExecFunc, projectID, sandboxID, command, 
 	stdout, stderr, exitCode, err := exec(ctx, projectID, command, workdir, timeout)
 	ended := time.Now()
 	if err != nil {
-		return Record{}, fmt.Errorf("evidence: execute %q: %w", command, err)
+		// Redact before echoing the command: a failing command may itself
+		// carry credentials that must not leak into logs.
+		safeCommand, _ := Redact(command)
+		return Record{}, fmt.Errorf("evidence: execute %q: %w", safeCommand, err)
 	}
 
 	command, commandRedacted := Redact(command)
