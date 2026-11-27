@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"AIxVuln/decision"
@@ -16,10 +17,11 @@ import (
 // Reason trigger values recorded on the project reason lease. They describe
 // which "new situation" rule fired; the set is intentionally small.
 const (
-	triggerInitial     = "initial"
-	triggerNewFacts    = "new_facts"
-	triggerNewHints    = "new_hints"
-	triggerOpenDrained = "open_intents_drained"
+	triggerInitial        = "initial"
+	triggerNewFacts       = "new_facts"
+	triggerNewHints       = "new_hints"
+	triggerOpenDrained    = "open_intents_drained"
+	triggerIntentDeferred = "intent_deferred"
 )
 
 // reservedBootstrapIntentContent is the fixed description of the single
@@ -71,6 +73,11 @@ func (d *Dispatcher) planProject(ctx context.Context, p graph.Project) (Decision
 	if err != nil {
 		return Decision{}, graphStats{}, false, fmt.Errorf("dispatch: plan project %s: %w", p.ID, err)
 	}
+	// No deferred intent is open any more: the cached all-deferred state is
+	// stale even if a later tick sees a different graph shape.
+	if len(stats.OpenIntentsList) == 0 {
+		d.clearDeferral(p.ID)
+	}
 
 	// A claimed reserved bootstrap intent means a bootstrap task is already
 	// running for this project; it owns the project until it concludes.
@@ -103,38 +110,70 @@ func (d *Dispatcher) planProject(ctx context.Context, p graph.Project) (Decision
 		}
 	}
 
-	// 3. Explore a claimable (open) ordinary intent. The optional decision gate
-	// runs after the pure rules: bootstrap and reason above are never gated,
-	// and a deferred intent is left open (not deleted) for a later tick.
-	if stats.OpenIntentID != "" {
-		if d.cfg.Decider != nil && !d.decideExplore(ctx, p, stats) {
+	// 3. Explore a claimable (open) ordinary intent. With no decision layer the
+	// original rule applies unchanged: explore the first open intent in export
+	// order. With a decider, every open intent is judged in order and the first
+	// allowed one is dispatched; deferred intents stay open.
+	if len(stats.OpenIntentsList) > 0 {
+		if d.cfg.Decider == nil {
+			return exploreDecision(p, stats.OpenIntentsList[0]), stats, true, nil
+		}
+		if d.deferralUnchanged(p.ID, stats) {
+			// This exact all-deferred graph was already handed to Reason; do not
+			// spend another JEV call or another Reason task on it.
+			return Decision{}, stats, false, nil
+		}
+		var deferred []string
+		for _, intent := range stats.OpenIntentsList {
+			claim := d.planClaim(p, stats, intent)
+			if d.decideExplore(ctx, p, claim, intent) {
+				d.clearDeferral(p.ID)
+				return exploreDecision(p, intent), stats, true, nil
+			}
+			deferred = append(deferred, claim.Signature)
+		}
+
+		// Every open intent was deferred or reviewed. Remember this exact state
+		// first so repeat ticks neither re-judge nor re-dispatch it. Hand the
+		// state to Reason only when nobody else holds the reason lease.
+		d.rememberDeferral(p.ID, stats, deferred)
+		if reasonLeaseHeld(p) {
 			return Decision{}, stats, false, nil
 		}
 		return Decision{
 			ProjectID: p.ID,
-			TaskType:  worker.TaskExplore,
-			IntentID:  stats.OpenIntentID,
+			TaskType:  worker.TaskReason,
+			Trigger:   triggerIntentDeferred,
 		}, stats, true, nil
 	}
 
 	return Decision{}, stats, false, nil
 }
 
-// decideExplore runs the optional decision gate for the first open ordinary
-// intent and reports whether the original explore rule may proceed.
+func exploreDecision(p graph.Project, intent openIntent) Decision {
+	return Decision{
+		ProjectID: p.ID,
+		TaskType:  worker.TaskExplore,
+		IntentID:  intent.ID,
+	}
+}
+
+// decideExplore runs the optional decision gate for one open ordinary intent
+// and reports whether it may be explored.
 //
 // The gate is additive and fail-safe by construction:
 //   - a decider error on an ordinary intent falls back to the original rules;
 //   - a decider error on a high-risk intent fails closed to review (defer);
 //   - a defer choice, deny, or any non-allow verdict defers the intent, which
-//     stays open (state unchanged) for a later tick;
+//     stays open (state unchanged). When every open intent is deferred, the
+//     planner hands the state to Reason with trigger intent_deferred; Reason
+//     then runs at most once per unchanged deferred state;
 //   - a high-risk intent is never auto-allowed, whatever the result says.
 //
-// A claim is recorded at most once per call, and only when the decider actually
-// returned a result.
-func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, stats graphStats) bool {
-	claim := planClaim(p, stats)
-	highRisk := isHighRiskIntent(stats.OpenIntentType)
+// A claim is recorded at most once per judged intent, and only when the decider
+// actually returned a result.
+func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, claim decision.Claim, intent openIntent) bool {
+	highRisk := isHighRiskIntent(intent.Type, intent.Content)
 
 	result, err := d.cfg.Decider.Judge(ctx, claim)
 	if err != nil {
@@ -145,8 +184,9 @@ func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, stats g
 
 	verdict := d.cfg.Policy.Decide(result)
 	if highRisk {
-		// Review, never auto-allow. At the planner point "review" means the
-		// intent is deferred back to Reason on a later tick.
+		// Review, never auto-allow. At the planner point review means the
+		// intent is deferred; once all open intents are deferred, Reason is
+		// invoked with trigger intent_deferred.
 		verdict = decision.VerdictReview
 	}
 
@@ -168,19 +208,19 @@ func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, stats g
 
 // planClaim builds the closed plan-point claim for one open intent. Content and
 // features are structural; the signature ignores the human text.
-func planClaim(p graph.Project, stats graphStats) decision.Claim {
-	content := stats.OpenIntentContent
+func (d *Dispatcher) planClaim(p graph.Project, stats graphStats, intent openIntent) decision.Claim {
+	content := intent.Content
 	if content == "" {
-		content = stats.OpenIntentID
+		content = intent.ID
 	}
 	features := decision.Features{
 		FactCount:   stats.FactCount,
 		IntentCount: stats.OrdinaryIntents,
 		OpenIntents: stats.OpenIntents,
-		IntentClass: stats.OpenIntentType,
+		IntentClass: intent.Type,
 	}
 	return decision.Claim{
-		ID:        fmt.Sprintf("%s:plan:%s", p.ID, stats.OpenIntentID),
+		ID:        fmt.Sprintf("%s:plan:%s", p.ID, intent.ID),
 		ProjectID: p.ID,
 		TaskType:  "explore",
 		Signature: decision.Signature("explore", features),
@@ -190,25 +230,47 @@ func planClaim(p graph.Project, stats graphStats) decision.Claim {
 		// Reason", never human approval.
 		Options: []string{"accept", "defer"},
 		Features: map[string]any{
-			"intent_class": stats.OpenIntentType,
-			"risk":         riskClass(stats.OpenIntentType),
+			"intent_class": intent.Type,
+			"risk":         riskClass(intent.Type, intent.Content),
+			// RemoteDecider maps a plan score below this bound to "defer", so a
+			// score in [review, allow) can never be silently accepted.
+			"defer_below": reviewThreshold(d.cfg.Policy),
 		},
 	}
 }
 
-// isHighRiskIntent reports whether an ordinary intent asks for an exploit-like
-// action that must always be reviewed rather than auto-allowed.
-func isHighRiskIntent(intentType string) bool {
-	switch strings.ToLower(strings.TrimSpace(intentType)) {
-	case "exploit_idea", "exploit", "poc", "attack":
-		return true
-	default:
-		return false
-	}
+// highRiskIntents types and content markers are a best-effort classification at
+// the plan point. Enforcement of dangerous actions stays with the binding and
+// guardrail points; here a high-risk intent is simply never auto-allowed.
+var highRiskIntentTypes = []string{"exploit_idea", "exploit", "poc", "attack"}
+
+var highRiskContentMarkers = []string{
+	"exploit", "poc", "attack",
+	"利用", "攻击", "验证",
 }
 
-func riskClass(intentType string) string {
-	if isHighRiskIntent(intentType) {
+// isHighRiskIntent reports whether an intent asks for an exploit-like action
+// that must always be reviewed rather than auto-allowed. Planner-generated
+// intents usually default to type "gap", so the normalized content is checked
+// as well; this is a heuristic, not a security boundary.
+func isHighRiskIntent(intentType, content string) bool {
+	typ := strings.ToLower(strings.TrimSpace(intentType))
+	for _, marker := range highRiskIntentTypes {
+		if typ == marker {
+			return true
+		}
+	}
+	text := strings.ToLower(content)
+	for _, marker := range highRiskContentMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func riskClass(intentType, content string) string {
+	if isHighRiskIntent(intentType, content) {
 		return "high"
 	}
 	return "normal"
@@ -223,6 +285,110 @@ func allowThreshold(p decision.Policy) float64 {
 	return 0.9
 }
 
+// reviewThreshold mirrors decision.Policy's default: the zero value means the
+// production 0.8 review threshold.
+func reviewThreshold(p decision.Policy) float64 {
+	if p.ReviewThreshold > 0 {
+		return p.ReviewThreshold
+	}
+	return 0.8
+}
+
+// deferredReasonState identifies the exact graph state already handed to Reason
+// after every open intent was deferred. A repeat tick with the same facts,
+// hints and deferred signatures must not re-judge or re-run Reason.
+type deferredReasonState struct {
+	FactCount  int
+	HintCount  int
+	Signatures []string
+}
+
+// deferralUnchanged reports whether this graph already produced a Reason task
+// for the same all-deferred state. A mismatch drops the stale cache.
+func (d *Dispatcher) deferralUnchanged(projectID string, stats graphStats) bool {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+
+	prev, ok := d.deferredReason[projectID]
+	if !ok {
+		return false
+	}
+	if prev.FactCount != stats.FactCount || prev.HintCount != stats.HintCount {
+		delete(d.deferredReason, projectID)
+		return false
+	}
+	signatures := openIntentSignatures(stats)
+	if !sameStrings(prev.Signatures, signatures) {
+		delete(d.deferredReason, projectID)
+		return false
+	}
+	return true
+}
+
+// rememberDeferral caches the state just handed to Reason.
+func (d *Dispatcher) rememberDeferral(projectID string, stats graphStats, signatures []string) {
+	sorted := append([]string(nil), signatures...)
+	sort.Strings(sorted)
+
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if d.deferredReason == nil {
+		d.deferredReason = make(map[string]deferredReasonState)
+	}
+	d.deferredReason[projectID] = deferredReasonState{
+		FactCount:  stats.FactCount,
+		HintCount:  stats.HintCount,
+		Signatures: sorted,
+	}
+}
+
+// clearDeferral drops the cached all-deferred state for a project, e.g. after an
+// intent was dispatched or the graph changed.
+func (d *Dispatcher) clearDeferral(projectID string) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	delete(d.deferredReason, projectID)
+}
+
+// openIntentSignatures returns the sorted plan signatures of every open
+// ordinary intent. It is used only to compare deferral state, never to judge.
+func openIntentSignatures(stats graphStats) []string {
+	signatures := make([]string, 0, len(stats.OpenIntentsList))
+	for _, intent := range stats.OpenIntentsList {
+		signatures = append(signatures, planSignature(stats, intent))
+	}
+	sort.Strings(signatures)
+	return signatures
+}
+
+func planSignature(stats graphStats, intent openIntent) string {
+	return decision.Signature("explore", decision.Features{
+		FactCount:   stats.FactCount,
+		IntentCount: stats.OrdinaryIntents,
+		OpenIntents: stats.OpenIntents,
+		IntentClass: intent.Type,
+	})
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// openIntent is the planner's view of one claimable ordinary intent.
+type openIntent struct {
+	ID      string
+	Type    string
+	Content string
+}
+
 // graphStats is the small projection of the YAML export used by the decision
 // rules. Keeping it behind parseGraphStats lets a future protocol Stats method
 // replace the YAML round-trip without touching the rules.
@@ -233,12 +399,10 @@ type graphStats struct {
 	// OpenIntents counts claimable ordinary intents (state=open). Reserved
 	// bootstrap intents are excluded: they are handled by the bootstrap task.
 	OpenIntents int
-	// OpenIntentID is the first open ordinary intent, in export order.
-	OpenIntentID string
-	// OpenIntentType and OpenIntentContent describe that intent; the decision
-	// gate builds its claim from them.
-	OpenIntentType    string
-	OpenIntentContent string
+	// OpenIntentsList lists every open ordinary intent in export order. The
+	// pure rule explores the first; the decision gate walks all of them so a
+	// deferred head intent cannot block later work.
+	OpenIntentsList []openIntent
 
 	// OrdinaryIntents counts every non-reserved intent regardless of state.
 	OrdinaryIntents int
@@ -316,11 +480,11 @@ func parseGraphStats(export string) (graphStats, error) {
 		stats.OrdinaryIntents++
 		if in.State == "open" {
 			stats.OpenIntents++
-			if stats.OpenIntentID == "" {
-				stats.OpenIntentID = in.ID
-				stats.OpenIntentType = strings.TrimSpace(in.Type)
-				stats.OpenIntentContent = strings.TrimSpace(in.Content)
-			}
+			stats.OpenIntentsList = append(stats.OpenIntentsList, openIntent{
+				ID:      in.ID,
+				Type:    strings.TrimSpace(in.Type),
+				Content: strings.TrimSpace(in.Content),
+			})
 		}
 	}
 	return stats, nil

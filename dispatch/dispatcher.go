@@ -53,6 +53,10 @@ type Dispatcher struct {
 
 	stateMu    sync.Mutex
 	lastReason map[string]lastReason
+	// deferredReason caches the exact all-deferred graph state already handed
+	// to Reason with trigger intent_deferred, so a repeat tick neither calls
+	// JEV nor starts another Reason task for unchanged work.
+	deferredReason map[string]deferredReasonState
 
 	// bootstrapAttempts counts consecutive bootstrap starts per project.
 	// bootstrapCappedWarned makes the retry-cap warning fire once per attempt
@@ -74,6 +78,7 @@ func New(cfg Config, client graphserver.Client, drivers []worker.Driver) *Dispat
 		registry:              worker.NewRegistry(worker.DefaultUnhealthyCooldown, drivers...),
 		running:               make(map[string]int),
 		lastReason:            make(map[string]lastReason),
+		deferredReason:        make(map[string]deferredReasonState),
 		bootstrapAttempts:     make(map[string]int),
 		bootstrapCappedWarned: make(map[string]bool),
 		randIntn:              rand.Intn,
@@ -300,6 +305,11 @@ func (d *Dispatcher) pruneLastReason(projects []graph.Project) {
 	for id := range d.bootstrapCappedWarned {
 		if _, ok := keep[id]; !ok {
 			delete(d.bootstrapCappedWarned, id)
+		}
+	}
+	for id := range d.deferredReason {
+		if _, ok := keep[id]; !ok {
+			delete(d.deferredReason, id)
 		}
 	}
 }

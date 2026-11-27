@@ -15,12 +15,14 @@ import (
 // --- decision fakes --------------------------------------------------------
 
 // fakeDecider returns one canned result and counts how often it was consulted.
+// results, when set, supplies a per-call sequence whose last element repeats.
 type fakeDecider struct {
-	mu     sync.Mutex
-	calls  int
-	result decision.Result
-	err    error
-	claims []decision.Claim
+	mu      sync.Mutex
+	calls   int
+	result  decision.Result
+	results []decision.Result
+	err     error
+	claims  []decision.Claim
 }
 
 func (f *fakeDecider) Judge(_ context.Context, claim decision.Claim) (decision.Result, error) {
@@ -30,6 +32,13 @@ func (f *fakeDecider) Judge(_ context.Context, claim decision.Claim) (decision.R
 	f.claims = append(f.claims, claim)
 	if f.err != nil {
 		return decision.Result{}, f.err
+	}
+	if len(f.results) > 0 {
+		idx := f.calls - 1
+		if idx >= len(f.results) {
+			idx = len(f.results) - 1
+		}
+		return f.results[idx], nil
 	}
 	return f.result, nil
 }
@@ -110,15 +119,22 @@ func decisionDispatcher(t *testing.T, client graphserver.Client, cfg Config) *Di
 // exploreGateFixture is a project that has left its initial state and exposes
 // one ordinary open intent of the given exported type.
 func exploreGateFixture(typ string) (*fakeClient, graph.Project) {
-	facts := append(originGoalFacts(), factFixture{"f001", "patch_profile"})
-	intents := []intentFixture{{
+	return exploreGateFixtureWith(typ, "verify unauthenticated code execution")
+}
+
+func exploreGateFixtureWith(typ, content string) (*fakeClient, graph.Project) {
+	return exploreGateFixtureIntents(intentFixture{
 		id:      "i001",
 		state:   "open",
-		content: "verify unauthenticated code execution",
+		content: content,
 		creator: "reason",
 		from:    []string{"f001"},
 		typ:     typ,
-	}}
+	})
+}
+
+func exploreGateFixtureIntents(intents ...intentFixture) (*fakeClient, graph.Project) {
+	facts := append(originGoalFacts(), factFixture{"f001", "patch_profile"})
 	client := &fakeClient{exports: map[string]string{
 		"p1": projectExport(facts, 0, intents),
 	}}
@@ -163,19 +179,106 @@ func TestPlanSkipsLowScoreIntent(t *testing.T) {
 	d := decisionDispatcher(t, client, Config{Decider: decider})
 
 	dec, ok := mustPlan(t, d, p)
-	if ok {
-		t.Fatalf("a low-score intent must be deferred, got %+v", dec)
+	if ok && dec.TaskType == worker.TaskExplore {
+		t.Fatalf("a low-score intent must never be explored, got %+v", dec)
+	}
+	if !ok || dec.TaskType != worker.TaskReason || dec.Trigger != triggerIntentDeferred {
+		t.Fatalf("an all-deferred project must hand its state to Reason, got ok=%v decision=%+v", ok, dec)
 	}
 	if decider.callCount() != 1 {
 		t.Fatalf("expected exactly one judgment, got %d", decider.callCount())
 	}
 
-	// Deferred, not deleted: the same still-open intent can be explored once
-	// the decision layer scores it highly.
+	// Deferred, not deleted: a graph change invalidates the cached deferral,
+	// so the same still-open intent is judged again and can now be explored.
+	facts := append(originGoalFacts(), factFixture{"f001", "patch_profile"}, factFixture{"f002", "observation"})
+	client.exports["p1"] = projectExport(facts, 0, []intentFixture{{
+		id:      "i001",
+		state:   "open",
+		content: "verify unauthenticated code execution",
+		creator: "reason",
+		from:    []string{"f001"},
+	}})
 	decider.result = decision.Result{Choice: "accept", Score: 0.95, Confidence: 0.95}
 	dec, ok = mustPlan(t, d, p)
 	if !ok || dec.TaskType != worker.TaskExplore || dec.IntentID != "i001" {
 		t.Fatalf("a deferred intent must stay open and be explorable later, got ok=%v decision=%+v", ok, dec)
+	}
+	if decider.callCount() != 2 {
+		t.Fatalf("a graph change must invalidate the deferral cache, got %d judgments", decider.callCount())
+	}
+}
+
+func TestPlanDispatchesAllowedIntentAfterDeferred(t *testing.T) {
+	client, p := exploreGateFixtureIntents(
+		intentFixture{id: "i001", state: "open", content: "collect low-value telemetry", creator: "reason", from: []string{"f001"}},
+		intentFixture{id: "i002", state: "open", content: "verify the authorization bypass", creator: "reason", from: []string{"f001"}},
+	)
+	decider := &fakeDecider{results: []decision.Result{
+		{Choice: "defer", Score: 0.1, Confidence: 0.95},
+		{Choice: "accept", Score: 0.95, Confidence: 0.99},
+	}}
+	d := decisionDispatcher(t, client, Config{Decider: decider})
+
+	dec, ok := mustPlan(t, d, p)
+	if !ok || dec.TaskType != worker.TaskExplore || dec.IntentID != "i002" {
+		t.Fatalf("a deferred head intent must not block a later allowed intent, got ok=%v decision=%+v", ok, dec)
+	}
+	if decider.callCount() != 2 {
+		t.Fatalf("expected both open intents to be judged in order, got %d", decider.callCount())
+	}
+}
+
+func TestPlanAllDeferredHandsToReasonOnce(t *testing.T) {
+	client, p := exploreGateFixture("")
+	decider := &fakeDecider{result: decision.Result{Choice: "defer", Confidence: 0.95}}
+	d := decisionDispatcher(t, client, Config{Decider: decider})
+
+	dec, ok := mustPlan(t, d, p)
+	if !ok || dec.TaskType != worker.TaskReason || dec.Trigger != triggerIntentDeferred {
+		t.Fatalf("expected one Reason task for the all-deferred state, got ok=%v decision=%+v", ok, dec)
+	}
+	if decider.callCount() != 1 {
+		t.Fatalf("expected one judgment, got %d", decider.callCount())
+	}
+
+	// The unchanged all-deferred graph must not be re-judged or re-sent.
+	if dec, ok := mustPlan(t, d, p); ok {
+		t.Fatalf("a repeat tick on the same deferred state must be a no-op, got %+v", dec)
+	}
+	if decider.callCount() != 1 {
+		t.Fatalf("a repeat tick must not call JEV again, got %d judgments", decider.callCount())
+	}
+}
+
+func TestPlanRepeatTickDoesNotRejudgeDeferred(t *testing.T) {
+	client, p := exploreGateFixture("")
+	client.projects = []graph.Project{p}
+	decider := &fakeDecider{result: decision.Result{Choice: "defer", Confidence: 0.95}}
+	d := New(Config{Decider: decider}, client, []worker.Driver{
+		newFakeDriver("reason", worker.TaskReason),
+	})
+
+	decisions, err := d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("first tick returned error: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].TaskType != worker.TaskReason || decisions[0].Trigger != triggerIntentDeferred {
+		t.Fatalf("expected one intent_deferred Reason decision, got %+v", decisions)
+	}
+	if decider.callCount() != 1 {
+		t.Fatalf("expected one judgment on the first tick, got %d", decider.callCount())
+	}
+
+	decisions, err = d.tick(context.Background())
+	if err != nil {
+		t.Fatalf("second tick returned error: %v", err)
+	}
+	if len(decisions) != 0 {
+		t.Fatalf("a repeat tick on an unchanged deferred graph must dispatch nothing, got %+v", decisions)
+	}
+	if decider.callCount() != 1 {
+		t.Fatalf("a repeat tick must not call JEV again, got %d judgments", decider.callCount())
 	}
 }
 
@@ -256,12 +359,49 @@ func TestDecisionClaimRecordedOnce(t *testing.T) {
 	if !contains(claim.Options, "defer") {
 		t.Fatalf("a plan claim must keep defer in its option set, got %v", claim.Options)
 	}
+	if got := claim.Features["defer_below"]; got != 0.8 {
+		t.Fatalf("plan claim defer_below must come from the review threshold, got %v", got)
+	}
 	meta, ok := store.lastMeta()
 	if !ok {
 		t.Fatal("expected recorded claim metadata")
 	}
 	if meta.Decision != string(decision.VerdictAllow) || meta.Model != "jev" {
 		t.Fatalf("unexpected claim metadata: %+v", meta)
+	}
+}
+
+func TestDecisionClaimCarriesDeferBelow(t *testing.T) {
+	cases := []struct {
+		name   string
+		policy decision.Policy
+		want   float64
+	}{
+		{name: "default review threshold", policy: decision.Policy{}, want: 0.8},
+		{name: "configured review threshold", policy: decision.Policy{ReviewThreshold: 0.75}, want: 0.75},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, p := exploreGateFixture("")
+			decider := &fakeDecider{result: decision.Result{Choice: "accept", Confidence: 0.95}}
+			store := &countingClaimStore{}
+			d := decisionDispatcher(t, client, Config{
+				Decider:    decider,
+				ClaimStore: store,
+				Policy:     tc.policy,
+			})
+
+			if _, ok := mustPlan(t, d, p); !ok {
+				t.Fatal("expected the allowed intent to be dispatched")
+			}
+			claim, ok := store.lastClaim()
+			if !ok {
+				t.Fatal("expected a recorded claim")
+			}
+			if got := claim.Features["defer_below"]; got != tc.want {
+				t.Fatalf("defer_below = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -281,6 +421,15 @@ func TestDecisionErrorFallsBackToLLM(t *testing.T) {
 }
 
 func TestDecisionNeverAutoAllowsHighRisk(t *testing.T) {
+	// assertNotExplored accepts the all-deferred outcome (a Reason task or a
+	// no-op) but rejects any explore decision.
+	assertNotExplored := func(t *testing.T, dec Decision, ok bool) {
+		t.Helper()
+		if ok && dec.TaskType == worker.TaskExplore {
+			t.Fatalf("a high-risk intent must never be auto-allowed, got %+v", dec)
+		}
+	}
+
 	t.Run("confident allow is still deferred", func(t *testing.T) {
 		client, p := exploreGateFixture("exploit_idea")
 		decider := &fakeDecider{result: decision.Result{
@@ -292,9 +441,30 @@ func TestDecisionNeverAutoAllowsHighRisk(t *testing.T) {
 		d := decisionDispatcher(t, client, Config{Decider: decider, ClaimStore: store})
 
 		dec, ok := mustPlan(t, d, p)
-		if ok {
-			t.Fatalf("a high-risk intent must never be auto-allowed, got %+v", dec)
+		assertNotExplored(t, dec, ok)
+		meta, ok := store.lastMeta()
+		if !ok {
+			t.Fatal("expected the high-risk decision to be recorded for review")
 		}
+		if meta.Decision != string(decision.VerdictReview) {
+			t.Fatalf("high-risk decision must be review, got %q", meta.Decision)
+		}
+	})
+
+	t.Run("planner gap intent with exploit content is never auto-allowed", func(t *testing.T) {
+		// Planner-generated intents default to type "gap"; the exploit
+		// classification must therefore also read the content.
+		client, p := exploreGateFixtureWith("gap", "利用反序列化执行任意代码")
+		decider := &fakeDecider{result: decision.Result{
+			Choice:     "accept",
+			Score:      0.99,
+			Confidence: 0.99,
+		}}
+		store := &countingClaimStore{}
+		d := decisionDispatcher(t, client, Config{Decider: decider, ClaimStore: store})
+
+		dec, ok := mustPlan(t, d, p)
+		assertNotExplored(t, dec, ok)
 		meta, ok := store.lastMeta()
 		if !ok {
 			t.Fatal("expected the high-risk decision to be recorded for review")
@@ -310,8 +480,9 @@ func TestDecisionNeverAutoAllowsHighRisk(t *testing.T) {
 		d := decisionDispatcher(t, client, Config{Decider: decider})
 
 		dec, ok := mustPlan(t, d, p)
-		if ok {
-			t.Fatalf("an unavailable decider must not auto-allow a high-risk intent, got %+v", dec)
+		assertNotExplored(t, dec, ok)
+		if ok && dec.TaskType != worker.TaskReason {
+			t.Fatalf("a high-risk deferral must hand back to Reason, got %+v", dec)
 		}
 	})
 }
