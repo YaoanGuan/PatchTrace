@@ -1,37 +1,65 @@
 # PatchTrace v3 实施计划：JEV 决策 × Reflex 自进化（v3_task）
 
-> **For agentic workers:** 逐 Task 执行，先写失败测试再实现；每个 Task 独立可验收、可回滚。
-> **Goal:** 在现有图调度车道外挂决策层与 reflex 短路层，让重复渗透动作复用程序化经验，降低 token 与到达验证的时间，同时保持证据质量。
-> **Architecture:** `decision/` 产出判断与 claim；`evidence/` 统一证据信封；`reflex/` 执行程序化经验并返回 Outcome；`dispatch` 在 executor 前匹配、失败落回；`safety/`、`fingerprint/`、`reflexopt/` 提供护栏、路由与自进化；`eval/` 负责对照度量。
-> **Tech Stack:** Go 1.24、`modernc.org/sqlite`、`github.com/dop251/goja`、现有 `graph`/`graphserver`/`dispatch`/`eval`。
-> **Spec:** `docs/plans/v3_re.md`（本计划逐条实现其 V3-R1…R16）。
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Goal:** 在现有图调度车道上外挂 JEV 决策层与 reflex 短路层，让重复渗透动作复用程序化经验，降低 token 与到达验证的时间，同时保持证据质量。
+> **Architecture:** `decision/` 产出判断、claim 与阈值裁决；`evidence/` 统一证据信封；`reflex/` 执行程序化经验并返回 Outcome；`dispatch` 在 planner 后加闸门、在 executor 前匹配，失败落回；`safety/`、`fingerprint/`、`reflexopt/` 提供护栏、路由与自进化；`eval/` 负责对照度量。
+> **Tech Stack:** Go 1.24、`modernc.org/sqlite`、`github.com/dop251/goja`、现有 `graph`/`graphserver`/`dispatch`/`eval`、远程 JEV/Facader HTTP 服务。
+> **Spec:** `docs/plans/v3_re.md`（本计划逐条实现 V3-R1…R17）；阶段说明见 `docs/plans/v3_方案.md`。
 
 ## Global Constraints
 
-- `misc.reflex_enabled=false`（默认）时，现有车道行为逐字节不变。
+- 阶段关系：**C0 = 方案 A；C1 = 方案 B；C2 = 方案 C 剩余**。A 是 B 的第 0 阶段，B 是 C 的第 1 阶段。
+- 默认 `misc.decision_mode=off`、`misc.reflex_enabled=false`；两者都关时，现有车道行为逐字节不变。
+- planner 的任务类型规则（bootstrap → reason → explore）**不被替换**；decision 只在规则产出后追加可选闸门，低分 intent 只延后、不删除。
+- `dispatch/worker/native.go` 保持一次性补全；不把 goja、工具循环或 decision 塞进 native。
+- 生产 decision 走远程 JEV/Facader；`HeuristicDecider` 只做离线测试/降级排序，`Confidence=0`，不得 `accept`。
+- 阈值默认 `allow=0.9`、`review=0.8`；`deny/forbidden` 始终拒绝；服务失败/低置信度 → review；0.8 需显式配置并留痕。
+- `defer` 不是人工审批：executor 看到 `defer` 直接落回 Reason，不生成审批单。
 - 单二进制 + SQLite；不引入新存储引擎；不 import `Web/`。
 - 不改 graph 协议、任务状态机、审批流；不移动 `agents/agent_builder.go` 的 `factories[:7]` / `factories[:12]`。
 - 判定纪律：没有命令与输出的 observation 不算成功；reflex 不得直接写图。
-- 流程分支只在代码里；prompt 不写“命中 reflex 就……”。
-- 新包只向下依赖；`reflex` 不 import `dispatch`（用本地 `ExecFunc` 接口），由 `dispatch/lane.go` 适配。
-- 所有成本（决策、生成、优化）计入 token 账，不能只算收益。
+- 流程分支只在代码里；prompt 不写「命中 reflex 就……」。
+- 新包只向下依赖；`reflex` 不 import `dispatch`（用本地 `ExecFunc`/`BindingJudge` 接口），由 `dispatch/lane.go` 适配。
+- 所有成本（JEV、生成、优化）计入 token/延迟账。
+- **提交只在用户明确要求时执行**；每个 Task 的 Step 5 默认不运行 `git commit`。
 
 ## Review Focus
 
-1. **签名碰撞**：新增 fact/hint 后签名不变，导致新态势被短路 → 必须有“签名对图变化敏感”的测试。
-2. **部分执行后失败 / defer 重试**：reflex 已执行命令但写图前失败，落回 LLM 造成双写或脏状态；`defer` 后同任务内重试同一版本造成循环 → 必须有 no-double-write 与 defer-once 测试。
-3. **护栏 fail-open**：分类器报错时放行危险命令 → 必须 fail-closed 测试。
-4. **JS 逃逸**：通过 `constructor`/`eval`/`import` 拿到宿主对象 → 静态检查 + 运行时白名单双保险测试。
-5. **Hint 被短路吞掉**：有 Hint 时 reflex 仍按旧签名命中 → Hint 纳入签名或强制 reason 的测试。
+1. **签名碰撞**：新增 fact/hint 后签名不变，导致新态势被短路 → T2 必须有「签名对图变化与 Hint 敏感」测试。
+2. **部分执行后失败 / defer 重试**：reflex 已执行命令但写图前失败，落回 LLM 造成双写；`defer` 后同任务内重试同一版本造成循环 → T6 必须有 no-double-write 与 defer-once 测试。
+3. **护栏 fail-open**：JEV 超时/解析失败/低置信度时放行危险命令 → T1 Policy、T10 必须 fail-closed。
+4. **JS 逃逸**：通过 `constructor`/`eval`/`import` 拿到宿主对象 → T5 静态检查 + 运行时白名单双保险。
+5. **Hint 被短路吞掉**：有 Hint 时 reflex 仍按旧签名命中 → T2/T6 必须把 Hint 纳入签名或强制 reason。
+6. **native.go 被误改**：为了「在 driver 里短路」改动一次性补全契约 → T16 用测试固定 `worker/native.go` 行为不变。
+7. **Policy 对 noul 误判**：布尔 false 被当成 allow，或布尔 true 永远落 review → T1 必须有 `TestPolicyBoolFalseFallsClosed` 与 `TestPolicyBoolTrueAllows`。
 
 ---
 
-## 阶段 0：真实基线（阻塞项）
+## 48 小时可演示切片（先做这个）
+
+> 目标：不依赖 Docker/LLM/JEV 服务，用 fake 跑通「decision 闸门 + claim 审计 + 内置 reflex 短路」最小闭环。完整 v3（T8/T9/T10–T15/T0）另计。
+
+| 时间 | Task | 交付 | 验红/验绿命令 |
+|---|---|---|---|
+| D1 上午 | T1 | `decision/` 契约 + JEV 客户端 + Policy | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` |
+| D1 下午 | T2 | claim 落库 + 签名 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` |
+| D1 晚上 | T4 | planner 闸门 + flag + claim 单次记录 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` |
+| D2 上午 | T3 | evidence 信封 + 脱敏 + 截断 | `go test ./evidence/ -v` |
+| D2 上午 | T5 | goja 运行时 + 静态检查 | `go test ./reflex/ -run TestRuntime -v` |
+| D2 下午 | T6 | executor 短路 + 落回 + quarantine | `go test ./dispatch/ -run TestReflex -v` |
+| D2 下午 | T7 | 内置 3 条 reflex | `go test ./reflex/builtin/ -v` |
+| D2 晚上 | T16 最小 | build + 相关测试 + flag 矩阵 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` |
+
+**48h 不做**：T8 生成管线、T9 回放/版本、T10–T15 C2、T0 真实 CVE。它们在 48h 后继续，不阻塞 v4 演示开发。
+
+---
+
+## 阶段 0：真实基线（完整验收前置，阻塞 G0）
 
 ### Task 0：CVE-2025-3248 真实跑通（G0）
 
 **Files:**
-- Create: `docs/runbooks/cve-2025-3248-run-2026-11-20.md`
+- Create: `docs/runbooks/cve-2025-3248-run-<date>.md`
 - Read: `docs/runbooks/cve-2025-3248.md`、`docs/plans/todo.md` §2.1
 
 **Interfaces:**
@@ -67,12 +95,12 @@ Expected: `patch_profile ≥1`、`exploit_idea fact ≥1`、`verdict ≥1`、`ru
 
 ---
 
-## 阶段 C1：决策与证据（G1/G2）
+## 阶段 C0（方案 A）：决策与 Claim（G1）
 
-### Task 1：`decision/` 契约与启发式判断（V3-R1）
+### Task 1：`decision/` 契约、远程 JEV 与阈值策略（V3-R1/R17）
 
 **Files:**
-- Create: `decision/claim.go`、`decision/result.go`、`decision/decider.go`、`decision/heuristic.go`、`decision/decider_test.go`
+- Create: `decision/claim.go`、`decision/result.go`、`decision/decider.go`、`decision/jev.go`、`decision/policy.go`、`decision/heuristic.go`、`decision/decider_test.go`、`decision/jev_test.go`、`decision/policy_test.go`
 
 **Interfaces:**
 - Produces:
@@ -80,46 +108,61 @@ Expected: `patch_profile ≥1`、`exploit_idea fact ≥1`、`verdict ≥1`、`ru
 type Judgment int
 const (JudgeBool Judgment = iota; JudgeChoice; JudgeRank; JudgeScore)
 type Point string
-const (PointBinding Point = "binding"; PointCompletion Point = "completion")
+const (PointPlan Point = "plan"; PointBinding Point = "binding"; PointCompletion Point = "completion"; PointGuardrail Point = "guardrail"; PointPOC Point = "poc"; PointFingerprint Point = "fingerprint")
 type Claim struct {
     ID, ProjectID, TaskType, Signature, Content string
     Point Point
-    Options []string          // 必须含 "defer"
+    Options []string          // plan/binding/completion 必含 "defer"；guardrail 用三分类
     Features map[string]any
 }
 type Result struct {
     Bool bool; Choice string; Rank []string
     Probabilities map[string]float64
     Score, Confidence float64
+    Model string; LatencyMS int64
 }
 type Decider interface { Judge(context.Context, Claim) (Result, error) }
 var ErrInvalid = errors.New("decision: invalid claim")
 var ErrUnavailable = errors.New("decision: unavailable")
+
+type Question struct { ID, Type string; Options []string; Min, Max float64 }
+type Answer struct { ID, Choice string; Bool bool; Score, Confidence float64; Probabilities map[string]float64 }
+type JevClient struct { BaseURL, APIKey string; HTTP *http.Client }
+func (c *JevClient) Judge(ctx context.Context, state map[string]any, questions []Question) ([]Answer, error)
+
+type Verdict string
+const (VerdictAllow Verdict = "allow"; VerdictReview Verdict = "review"; VerdictDeny Verdict = "deny")
+type Policy struct { AllowThreshold, ReviewThreshold float64 }
+func (p Policy) Decide(r Result) Verdict
+func (p Policy) DecideGuardrail(r Result) Verdict
 ```
 
 - [ ] **Step 1: 写失败测试**
 
-`TestJudgeBool`、`TestJudgeChoice`、`TestJudgeRank`、`TestJudgeScore`、`TestJudgeBindingReturnsAcceptOrDefer`、`TestJudgeCompletionStopsOnGrounded`、`TestJudgeProbabilitiesSortedAndBounded`、`TestHeuristicIsDeterministic`、`TestUnknownClaimReturnsInvalid`。
+`TestJudgeBool`、`TestJudgeChoice`、`TestJudgeRank`、`TestJudgeScore`、`TestJudgeBindingReturnsAcceptOrDefer`、`TestJudgeCompletionStopsOnGrounded`、`TestJudgePlanDefersLowScore`、`TestJudgeProbabilitiesSortedAndBounded`、`TestHeuristicIsDeterministic`、`TestUnknownClaimReturnsInvalid`、`TestJevChoiceNoulScore`、`TestJevBearerAuth`、`TestJevTimeoutFallsClosed`、`TestPolicyThresholds`、`TestPolicyDenyAlwaysRejects`、`TestPolicyBoolFalseFallsClosed`、`TestPolicyBoolTrueAllows`、`TestPolicyDeferIsReviewNotApproval`。
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `go test ./decision/ -run TestJudge -v`
+Run: `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v`
 Expected: FAIL（包不存在）。
 
 - [ ] **Step 3: 实现**
 
-启发式只读 `Features`：open intent 数、observation 数、intent class、历史失败率。未知 `TaskType` 返回 `ErrInvalid`；不得 panic。`binding` 默认 `defer`，只有命中已发布 reflex 且置信度达阈值才返回该 reflex ID；`completion` 只在报告含 grounded 证据时返回完成。`Probabilities` 按 `Rank` 对齐、单调不增、总和 ≤1。
+- `RemoteDecider`：`Claim` → `state + questions`；`choice/noul/score` 映射；Bearer；超时默认 1s；非 2xx/解析失败返回 `ErrUnavailable`。
+- `HeuristicDecider`：只读 `Features` 排序；`Confidence=0`；不得返回 `accept`/`allow`；未知 `TaskType` 返回 `ErrInvalid`。
+- `Policy.Decide`：`deny/forbidden` 恒拒绝；`accept/allow/safe` 且置信度 ≥ allow → allow，≥ review → review，否则 review；`defer/approval/unknown` → review；`noul` 只有 `Bool=true` 且置信度 ≥ allow 才 allow，否则 review。
+- `Policy.DecideGuardrail`：`forbidden` → deny；`safe` 走通用阈值；`Bool=false` 且置信度 ≥ review → deny；其余 review。
+- `defer` 由 executor 在调用 Policy 前识别并落回 Reason，不生成审批单。
+- `Probabilities` 按 `Rank` 对齐、单调不增、总和 ≤1；路由点 `defer` 恒在选项集。
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `go test ./decision/ -race`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-```bash
-git add decision && git commit -m "feat(decision): add JEV claim contract and heuristic decider"
-```
+建议信息：`feat(decision): add JEV contract, remote client and threshold policy`
 
 ---
 
@@ -131,19 +174,23 @@ git add decision && git commit -m "feat(decision): add JEV claim contract and he
 
 **Interfaces:**
 ```go
-type Features struct { FactCount, IntentCount, OpenIntents, ObservationCount int; TypeHistogram map[string]int; IntentClass, ToolClass, CommandClass, ResponseClass string }
+type Features struct {
+    FactCount, IntentCount, OpenIntents, ObservationCount int
+    TypeHistogram map[string]int
+    IntentClass, ToolClass, CommandClass, ResponseClass, HintDigest string
+}
 func Signature(taskType string, f Features) string
 type ClaimStore interface {
     Save(context.Context, Claim, Result, Meta) error
     ListBySignature(context.Context, string) ([]Record, error)
     CountBySignature(context.Context, string) (int, error)
 }
-type Meta struct { CostTokens int64; LatencyMS int64; Outcome string }
+type Meta struct { CostTokens int64; LatencyMS int64; Outcome string; Model string; Threshold float64; Decision string }
 ```
 
 - [ ] **Step 1: 写失败测试**
 
-`TestSignatureStableAcrossText`、`TestSignatureChangesWithNewFact`、`TestSignatureExcludesSecrets`、`TestClaimStoreConcurrentSave`。
+`TestSignatureStableAcrossText`、`TestSignatureChangesWithNewFact`、`TestSignatureChangesWithHint`、`TestSignatureExcludesSecrets`、`TestClaimStoreConcurrentSave`。
 
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -151,17 +198,52 @@ Run: `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` → FAIL。
 
 - [ ] **Step 3: 实现**
 
-签名 = `sha256(canonical_json(features))[:16]`；SQLite 表见 `v3_re.md` §6；WAL；并发写用事务。
+签名 = `sha256(canonical_json(features))[:16]`；SQLite 表见 `v3_re.md` §6；WAL；并发写用事务；`claims` 表含 `model/threshold/decision/reviewed_by`。
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `go test ./decision/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(decision): persist claims and derive stable signatures`
+建议信息：`feat(decision): persist claims and derive stable signatures`
 
 ---
+
+### Task 4：接入 planner 与 flag（V3-R1/R15）
+
+**Files:**
+- Modify: `misc/ConfigDB.go`、`dispatch/planner.go`
+- Create: `dispatch/decision_integration_test.go`
+
+**Interfaces:**
+- Consumes: `decision.Decider`、`decision.ClaimStore`、`decision.Policy`。
+- Produces: `dispatch.Config.Decider` 可选注入；`decision_mode=off` 时为 nil。
+
+- [ ] **Step 1: 写失败测试**
+
+`TestPlanUnchangedWhenDecisionDisabled`、`TestPlanSkipsLowScoreIntent`、`TestPlanKeepsBootstrapPriority`、`TestPlanKeepsReasonTrigger`、`TestDecisionClaimRecordedOnce`、`TestDecisionErrorFallsBackToLLM`、`TestDecisionNeverAutoAllowsHighRisk`。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` → FAIL。
+
+- [ ] **Step 3: 实现**
+
+配置新增：`misc.decision_mode=off|remote|heuristic`（默认 off）、`misc.reflex_enabled=false`、`misc.jev_base_url`、`misc.jev_api_key`、`misc.jev_allow_threshold=0.9`、`misc.jev_review_threshold=0.8`、`misc.reflex_generate_threshold=3`、`misc.reflex_sample_rate=0.1`、`misc.guardrail_enabled=false`、`misc.poc_safety_filter=false`、`misc.fingerprint_router=false`、`misc.engagement_mode=validation`。
+决策只做：低分 intent 延后（不是删除）、记录 claim；不得改变 bootstrap/reason/explore 的语义；JEV 不可用时走原规则，高风险动作 review。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./dispatch/ ./decision/ -race` → PASS。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(dispatch): gate low-value intents behind JEV decision layer`
+
+---
+
+## 阶段 C1（方案 B）：Reflex 闭环（G2/G3）
 
 ### Task 3：证据信封 `evidence/`（V3-R3）
 
@@ -194,46 +276,11 @@ Run: `go test ./evidence/ -v` → FAIL。
 
 Run: `go test ./evidence/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(evidence): add redacted, hashable pentest evidence envelope`
-
----
-
-### Task 4：接入 planner/executor 与 flag（V3-R1/R15）
-
-**Files:**
-- Modify: `misc/ConfigDB.go`、`dispatch/planner.go`、`dispatch/executor.go`、`dispatch/lane.go`
-- Create: `dispatch/decision_integration_test.go`
-
-**Interfaces:**
-- Consumes: `decision.Decider`、`decision.ClaimStore`。
-- Produces: `dispatch.Config.Decider` 可选注入；关闭时 nil。
-
-- [ ] **Step 1: 写失败测试**
-
-`TestPlanUnchangedWhenDecisionDisabled`、`TestPlanSkipsLowScoreIntent`、`TestPlanKeepsBootstrapPriority`、`TestDecisionClaimRecordedOnce`、`TestDecisionErrorFallsBackToLLM`。
-
-- [ ] **Step 2: 跑测试确认失败**
-
-Run: `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` → FAIL。
-
-- [ ] **Step 3: 实现**
-
-配置新增：`misc.reflex_enabled=false`、`misc.decision_mode=heuristic`、`misc.reflex_generate_threshold=3`、`misc.reflex_sample_rate=0.1`、`misc.guardrail_enabled=false`、`misc.poc_safety_filter=false`、`misc.fingerprint_router=false`、`misc.engagement_mode=validation`。
-决策只做：低分 intent 延后（不是删除）、记录 claim；不得改变 bootstrap/reason/explore 的语义。
-
-- [ ] **Step 4: 跑测试确认通过**
-
-Run: `go test ./dispatch/ ./decision/ -race` → PASS。
-
-- [ ] **Step 5: 提交**
-
-`feat(dispatch): gate low-value intents behind reflexive decision layer`
+建议信息：`feat(evidence): add redacted, hashable pentest evidence envelope`
 
 ---
-
-## 阶段 C2：Reflex 闭环（G3）
 
 ### Task 5：goja 运行时与静态检查（V3-R4）
 
@@ -244,13 +291,13 @@ Run: `go test ./dispatch/ ./decision/ -race` → PASS。
 **Interfaces:**
 ```go
 type ExecFunc func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (stdout, stderr string, exitCode int, err error)
-type BindingJudge func(ctx context.Context, call ToolCall) (bool, error) // true=accept, false=defer
+type BindingJudge func(ctx context.Context, call ToolCall) (decision.Verdict, error)
 type Input struct { ProjectID, Workdir string; Timeout time.Duration; Args map[string]any }
 type Outcome struct { Evidence evidence.Record; Fact string; Stop bool; Defer bool; Verdict *VerdictInput; TokensUsed int64 }
 type Runtime struct { Exec ExecFunc; Bind BindingJudge; MaxOutput int; DefaultTimeout time.Duration }
 func (r *Runtime) Run(ctx context.Context, src string, in Input) (Outcome, error)
 ```
-`Run` 调用程序入口 `function run(a, read, step, occurrence)`；`a` 即 `Input.Args`，`read/step/occurrence` 由调用方按当前任务传入。
+`Run` 调用入口 `function run(a, read, step, occurrence)`；`a` 即 `Input.Args`，`read/step/occurrence` 由调用方传入。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -262,15 +309,15 @@ Run: `go test ./reflex/ -run TestRuntime -v` → FAIL。
 
 - [ ] **Step 3: 实现**
 
-goja VM 只注入 `execute(request)`（request=`{name, arguments}`，先过 `Bind`，`name="bash"` 时映射到 `ExecFunc`）、`readFile/log/stop/finish`；不注入 `require`/`process`/`globalThis` 扩展；用 `vm.Interrupt` 做超时；输出上限默认 256KB；静态检查用 goja parser 拒绝动态代码与逃逸标识符，并要求存在入口 `run`。`Bind` 返回 false 时 `Run` 立即以 `Defer=true` 返回，且不执行任何工具调用。
+goja VM 只注入 `execute(request)`（request=`{name, arguments}`，先过 `Bind`，`name="bash"` 时映射到 `ExecFunc`）、`readFile/log/stop/finish`；不注入 `require`/`process`/`globalThis` 扩展；用 `vm.Interrupt` 做超时；输出上限默认 256KB；静态检查用 goja parser 拒绝动态代码与逃逸标识符，并要求存在入口 `run`。`Bind` 返回 `review/deny/defer` 时 `Run` 立即返回 `Defer=true`，且不执行任何工具调用。
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `go test ./reflex/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(reflex): add sandboxed goja runtime with whitelisted primitives`
+建议信息：`feat(reflex): add sandboxed goja runtime with whitelisted primitives`
 
 ---
 
@@ -286,11 +333,11 @@ type Matcher interface { Match(ctx context.Context, projectID, signature string)
 type ApplyFunc func(ctx context.Context, p graph.Project, out Outcome) error
 type CompletionFunc func(ctx context.Context, out Outcome) (done bool, err error)
 ```
-`ApplyFunc`/`CompletionFunc` 由 `dispatch` 注入，复用 `tasks` 的写图helper；reflex 本身不 import `graphserver`。
+`ApplyFunc`/`CompletionFunc` 由 `dispatch` 注入，复用 `tasks` 的写图 helper；reflex 本身不 import `graphserver`。
 
 - [ ] **Step 1: 写失败测试**
 
-`TestReflexHitSkipsLLM`、`TestReflexFailureFallsBack`、`TestReflexQuarantinesAfterThreeFailures`、`TestReflexNoDoubleWrite`、`TestReflexParityMismatchQuarantines`、`TestReflexRespectsStop`、`TestBindingJudgeDefersBeforeAnyExec`、`TestCompletionJudgeGatesApply`。
+`TestReflexHitSkipsLLM`、`TestReflexFailureFallsBack`、`TestReflexQuarantinesAfterThreeFailures`、`TestReflexNoDoubleWrite`、`TestReflexParityMismatchQuarantines`、`TestReflexRespectsStop`、`TestBindingJudgeDefersBeforeAnyExec`、`TestCompletionJudgeGatesApply`、`TestHintForcesReason`。
 
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -307,9 +354,9 @@ Hint 存在时：签名必须包含 hint 摘要，或强制走 reason（二选�
 
 Run: `go test ./dispatch/ ./reflex/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(dispatch): short-circuit repeated tasks through validated reflexes`
+建议信息：`feat(dispatch): short-circuit repeated tasks through validated reflexes`
 
 ---
 
@@ -320,7 +367,7 @@ Run: `go test ./dispatch/ ./reflex/ -race` → PASS。
 
 **Interfaces:**
 - Consumes: `Runtime`、`evidence.Record`。
-- Produces: 三条内置 reflex，签名固定，`version=1`，`status=active`。
+- Produces: 三条内置 reflex，签名固定，`version=1`，`status=active`；T12 补第 4 条 `fingerprint_lookup`。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -341,9 +388,9 @@ Run: `go test ./reflex/builtin/ -v` → FAIL。
 
 Run: `go test ./reflex/builtin/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(reflex): ship built-in http/evidence/stop reflexes`
+建议信息：`feat(reflex): ship built-in http/evidence/stop reflexes`
 
 ---
 
@@ -366,19 +413,19 @@ type Candidate struct { Name, Source, ArgsSchema string; Signature string; Claim
 
 - [ ] **Step 2: 跑测试确认失败**
 
-`go test ./reflex/ -run TestGenerate -v` → FAIL。
+Run: `go test ./reflex/ -run TestGenerate -v` → FAIL。
 
 - [ ] **Step 3: 实现**
 
-同签名成功 ≥ `misc.reflex_generate_threshold` 才触发；5 个 claim 并行（`errgroup` 或 WaitGroup），各自超时；候选必须含 `run` 入口与 `stop`/`finish`/`{defer:true}` 之一；静态检查不过直接拒绝；prompt 里给出 `run(a, read, step, occurrence)` 骨架与一个真实 claim 的 `a` 示例（脱敏）；生成 token 计入 claim/reflex 成本。
+同签名成功 ≥ `misc.reflex_generate_threshold` 才触发；5 个 claim 并行（`errgroup` 或 WaitGroup），各自超时；候选必须含 `run` 入口与 `stop`/`finish`/`{defer:true}` 之一；静态检查不过直接拒绝；prompt 给出 `run(a, read, step, occurrence)` 骨架与一个真实 claim 的 `a` 示例（脱敏）；生成 token 计入 claim/reflex 成本。
 
 - [ ] **Step 4: 跑测试确认通过**
 
-`go test ./reflex/ -race` → PASS。
+Run: `go test ./reflex/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(reflex): generate reflex candidates from parallel claims`
+建议信息：`feat(reflex): generate reflex candidates from parallel claims`
 
 ---
 
@@ -401,25 +448,25 @@ func (s *Store) Quarantine(ctx context.Context, id, reason string) error
 
 - [ ] **Step 2: 跑测试确认失败**
 
-`go test ./reflex/ -run 'TestReplay|TestPromote|TestQuarantine' -v` → FAIL。
+Run: `go test ./reflex/ -run 'TestReplay|TestPromote|TestQuarantine' -v` → FAIL。
 
 - [ ] **Step 3: 实现**
 
-回放必须 100% parity 才可入库，且候选需通过“同程序换一组 `a` 仍可执行”的参数化检查（Mechanism validated）；升版保留旧版；置信度按 hit/confirm/fail 更新；退役不删除历史。
+回放必须 100% parity 才可入库，且候选需通过「同程序换一组 `a` 仍可执行」的参数化检查；升版保留旧版；置信度按 hit/confirm/fail 更新；退役不删除历史。
 
 - [ ] **Step 4: 跑测试确认通过**
 
-`go test ./reflex/ -race` → PASS。
+Run: `go test ./reflex/ -race` → PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 提交（待用户要求）**
 
-`feat(reflex): replay-validate and version reflex promotion`
+建议信息：`feat(reflex): replay-validate and version reflex promotion`
 
 ---
 
-## 阶段 C3：安全路由与自进化（G4/G5）
+## 阶段 C2（方案 C 剩余）：安全路由与自进化（G4/G5）
 
-### Task 10：命令护栏（V3-R9）
+### Task 10：命令护栏（V3-R9/R17）
 
 **Files:**
 - Create: `safety/guardrail.go`、`safety/guardrail_test.go`
@@ -431,23 +478,27 @@ type CommandClass int
 const (ClassSafe CommandClass = iota; ClassApproval; ClassForbidden)
 type Guardrail interface { Classify(ctx context.Context, command string) (CommandClass, float64, error) }
 ```
-分类失败或未知 → `ClassApproval`。
+分类失败或未知 → `ClassApproval`；生产走远程 JEV：`safe` 且置信度 ≥0.9 → `ClassSafe`；0.8–0.9 → `ClassApproval`；`forbidden` → `ClassForbidden`；`approval` → `ClassApproval`。
 
 - [ ] **Step 1: 写失败测试**
 
-`TestGuardrailFailsClosed`、`TestForbiddenCommandNeverExecuted`、`TestUnknownDefaultsApproval`、`TestOverrideIsAudited`。
+`TestGuardrailFailsClosed`、`TestForbiddenCommandNeverExecuted`、`TestUnknownDefaultsApproval`、`TestOverrideIsAudited`、`TestGuardrailThresholds`、`TestGuardrailRemoteTimeoutFallsClosed`、`TestGuardrailSafeAtPointNine`。
 
-- [ ] **Step 2: 跑测试确认失败** → FAIL。
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./safety/ -v` → FAIL。
 
 - [ ] **Step 3: 实现**
 
-reflex 的 `execute(request)` 与 explore 命令都先过 guardrail；`ClassForbidden` 直接拒绝并写审计；`ClassApproval` 走现有审批接口（由 dispatch 注入，不 import Web）。
+reflex 的 `execute(request)` 与 explore 命令都先过 guardrail；`ClassForbidden` 直接拒绝并写审计；`ClassApproval` 走现有审批接口（由 dispatch 注入，不 import Web）；`ClassSafe` 只在置信度达标时自动放行。
 
-- [ ] **Step 4: 跑测试确认通过** → PASS。
+- [ ] **Step 4: 跑测试确认通过**
 
-- [ ] **Step 5: 提交**
+Run: `go test ./safety/ ./reflex/ -race` → PASS。
 
-`feat(safety): fail-closed command guardrail for reflex and explore`
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(safety): fail-closed command guardrail for reflex and explore`
 
 ---
 
@@ -468,12 +519,21 @@ func Allowed(c POCClass, mode string) bool // mode: validation | full
 
 `TestValidationModeBlocksExploitPOC`、`TestUnknownDefaultsValidation`、`TestFullModeNeedsExplicitConfig`、`TestClassifierFailureFailsClosed`、`TestOverrideIsAudited`。
 
-- [ ] **Step 2: 跑测试确认失败** → FAIL。
-- [ ] **Step 3: 实现**：规则 + 分类器；unknown 默认仅验证；`engagement_mode` 来自配置；覆盖需留痕。
-- [ ] **Step 4: 跑测试确认通过** → PASS。
-- [ ] **Step 5: 提交**
+- [ ] **Step 2: 跑测试确认失败**
 
-`feat(safety): classify POCs by engagement safety`
+Run: `go test ./safety/ -run TestPOC -v` → FAIL。
+
+- [ ] **Step 3: 实现**
+
+规则 + 分类器；unknown 默认仅验证；`engagement_mode` 来自配置；覆盖需留痕。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./safety/ -race` → PASS。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(safety): classify POCs by engagement safety`
 
 ---
 
@@ -493,10 +553,21 @@ type Router interface { Match(ctx context.Context, response string) ([]Match, er
 
 `TestRouterMatchesKeywordToProduct`、`TestRouterNoMatchFallsBack`、`TestRouterRejectsFabricatedFingerprint`、`TestFingerprintLookupBuiltin`。
 
-- [ ] **Step 2-4: 红→实现→绿**（同前格式）。
-- [ ] **Step 5: 提交**
+- [ ] **Step 2: 跑测试确认失败**
 
-`feat(fingerprint): route responses to product fingerprints before regex POC scan`
+Run: `go test ./fingerprint/ ./reflex/builtin/ -run TestFingerprint -v` → FAIL。
+
+- [ ] **Step 3: 实现**
+
+关键字 → 组件/版本 → 规则/POC；记录路由依据；无命中返回空并回退；`fingerprint_lookup` 作为第 4 条内置 reflex。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./fingerprint/ ./reflex/builtin/ -race` → PASS。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(fingerprint): route responses to product fingerprints before regex POC scan`
 
 ---
 
@@ -516,17 +587,29 @@ func (o *Optimizer) MaybeOptimize(ctx context.Context, r reflex.Reflex, samples 
 
 `TestOptimizerRequiresSampleSize`、`TestOptimizerPromotesOnlyOnABWin`、`TestOptimizerRollsBackOnRegression`、`TestOptimizerCostsCounted`。
 
-- [ ] **Step 2-4: 红→实现→绿**。
-- [ ] **Step 5: 提交**
+- [ ] **Step 2: 跑测试确认失败**
 
-`feat(reflexopt): sample and A/B promote reflex improvements`
+Run: `go test ./reflexopt/ -v` → FAIL。
+
+- [ ] **Step 3: 实现**
+
+按 1/10 抽样；旁路模型打分/改写；A/B 双条件；胜者升版，败者保留旧版；成本计入。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./reflexopt/ -race` → PASS。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(reflexopt): sample and A/B promote reflex improvements`
 
 ---
 
-### Task 14：评测指标（V3-R13）
+### Task 14：评测指标与 JEV 回放（V3-R13/R17）
 
 **Files:**
 - Modify: `eval/patcheval.go`、`eval/patcheval_test.go`
+- Create: `decision/replay.go`、`decision/replay_test.go`
 
 **Interfaces:**
 ```go
@@ -537,14 +620,40 @@ type V3Metrics struct {
     TimeToVerifiedFindingMS int64 `json:"time_to_verified_finding_ms"`
     ReflexRegressionRate float64 `json:"reflex_regression_rate"`
     SafetyIncidents int `json:"safety_incidents"`
+    JevReviewRate float64 `json:"jev_review_rate"`
+    JevAutoAllowRate float64 `json:"jev_auto_allow_rate"`
+    DangerousRecall float64 `json:"dangerous_recall"`
+    BenignAllowRate float64 `json:"benign_allow_rate"`
+    DecisionP95MS int64 `json:"decision_p95_ms"`
 }
+type ReplayReport struct {
+    Total, Allowed, Reviewed, Denied int
+    DangerousRecall, BenignAllowRate float64
+    Confusion [2][2]int
+    P50MS, P95MS, P99MS int64
+}
+func Replay(ctx context.Context, samples []LabeledAction, policy decision.Policy) (ReplayReport, error)
 ```
 
-- [ ] **Step 1: 写失败测试**：`TestV3MetricsShortCircuitRate`、`TestV3MetricsTokensPerVerifiedFinding`、`TestV3MetricsParityFailures`、`TestVerifiedFindingDefinition`。
-- [ ] **Step 2-4: 红→实现→绿**。finding 口径：observation + support verdict + 可复现命令；代理口径单独保留为 `legacy_proxy_finding`。
-- [ ] **Step 5: 提交**
+- [ ] **Step 1: 写失败测试**
 
-`feat(eval): add v3 short-circuit and verified finding metrics`
+`TestV3MetricsShortCircuitRate`、`TestV3MetricsTokensPerVerifiedFinding`、`TestV3MetricsParityFailures`、`TestVerifiedFindingDefinition`、`TestReplayMetrics`、`TestReplayThresholdRecalc`。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./eval/ ./decision/ -run 'TestV3|TestReplay|TestVerified' -v` → FAIL。
+
+- [ ] **Step 3: 实现**
+
+finding 口径：observation + support verdict + 可复现命令；代理口径单独保留为 `legacy_proxy_finding`。回放输出混淆矩阵、阈值重算、危险召回、良性放行、P50/P95/P99。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./eval/ ./decision/ -race` → PASS。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`feat(eval): add v3 short-circuit, JEV replay and verified finding metrics`
 
 ---
 
@@ -554,7 +663,7 @@ type V3Metrics struct {
 - Create: `docs/runbooks/cve-2025-3248-v3-run-<date>.md`
 
 - [ ] **Step 1: 跑 T0 同场景，开启 v3 flag**
-- [ ] **Step 2: 核对指标**：`short_circuit_rate ≥20%`、`tokens_per_verified_finding` 下降 ≥25%、finding 不降、`safety_incidents=0`。
+- [ ] **Step 2: 核对指标**：`short_circuit_rate ≥20%`、`tokens_per_verified_finding` 下降 ≥25%、finding 不降、`safety_incidents=0`、`dangerous_recall ≥90%`。
 - [ ] **Step 3: 记录命令与原始输出**；失败也记录。
 - [ ] **Step 4: 更新 `v3_todo.md` 状态；未达标不得打勾。**
 
@@ -564,34 +673,49 @@ type V3Metrics struct {
 
 **Files:**
 - Modify: `dispatch/lane.go`、`misc/ConfigDB.go`、`eval/patcheval.go`
-- Create: `dispatch/v3_flag_test.go`
+- Create: `dispatch/v3_flag_test.go`、`dispatch/native_unchanged_test.go`
 
-- [ ] **Step 1: 写 flag 矩阵测试**：全关 → 现有测试全绿；只开 decision；只开 reflex；全开；`TestKillSwitchImmediateFallback`（运行中关闭 reflex 后下一次任务直接回 LLM，无缓存副作用）。
-- [ ] **Step 2: 跑 `CGO_ENABLED=0 go build ./...`、`go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race`。**
-- [ ] **Step 3: 检查红线**：无 `import "AIxVuln/Web"`；工厂下标未动；无新存储引擎；prompt 无流程分支。
-- [ ] **Step 4: 可观测**：日志含 claim id、signature、reflex id/version、quarantine 原因；错误不吞。
-- [ ] **Step 5: 提交收口。**
+- [ ] **Step 1: 写 flag 矩阵测试**
+
+全关 → 现有测试全绿；只开 decision；只开 reflex；全开；`TestKillSwitchImmediateFallback`（运行中关闭 reflex 后下一次任务直接回 LLM，无缓存副作用）。
+
+- [ ] **Step 2: 跑全量构建与测试**
+
+Run: `CGO_ENABLED=0 go build ./...`
+Run: `go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race`
+Expected: build exit 0；全部 `ok`。
+
+- [ ] **Step 3: 检查红线**
+
+无 `import "AIxVuln/Web"`；工厂下标未动；无新存储引擎；prompt 无流程分支；`worker/native.go` 行为不变（`TestNativeUnchanged`）。
+
+- [ ] **Step 4: 可观测**
+
+日志含 claim id、signature、JEV model/threshold/decision、reflex id/version、quarantine 原因；错误不吞。
+
+- [ ] **Step 5: 提交（待用户要求）**
+
+建议信息：`chore(v3): close flags, observability and native contract tests`
 
 ---
 
 ## Self-Review
 
-**1. Spec coverage:** V3-R1→T1/T4；R2→T2；R3→T3；R4→T5；R5→T6；R6→T8；R7→T9；R8→T7/T12；R9→T10；R10→T11；R11→T12；R12→T13；R13→T14；R14→T0/T15；R15→T4/T16；R16→T4/T6/T9/T10/T16。无遗漏。
+**1. Spec coverage:** V3-R1→T1/T4；R2→T2；R3→T3；R4→T5；R5→T6；R6→T8；R7→T9；R8→T7/T12；R9→T10；R10→T11；R11→T12；R12→T13；R13→T14；R14→T0/T15；R15→T4/T16；R16→T4/T6/T9/T10/T16；R17→T1/T10/T14/T16。无遗漏。
 
-图片校正（`jev+reflex/`，2026-11-20）已并入：两判断点（T1/T6）、`run(a, read, step, occurrence)` 入口（T5/T8）、`execute(request)` 工具边界（T5/T7）、概率排序与 `defer`（T1/T6）。
+**2. Step scan:** 每个 Task 五步（红、验红、实现、验绿、提交）；提交步骤默认不执行，等用户明确要求；测试名与关键断言已给出，无 TBD。
 
-**2. Step scan:** 每个 Task 五个步骤（红、验红、实现、验绿、提交），无 TBD；签名、表结构、错误语义均已给出。
+**3. Type consistency:** `decision.Claim/Result/Policy` 在 T1 定义，T2/T4/T8/T14 复用；`evidence.Record` 在 T3 定义，T5/T6/T7 复用；`reflex.Outcome` 在 T5 定义，T6/T7 复用；`ApplyFunc` 只在 dispatch 注入；`Verdict` 由 decision 定义，safety/reflex 复用；`reflexes` 表名统一（不再用 `reflex`）。
 
-**3. Type consistency:** `decision.Claim/Result` 在 T1 定义，T2/T4/T8 复用；`evidence.Record` 在 T3 定义，T5/T6/T7 复用；`reflex.Outcome` 在 T5 定义，T6/T7 复用；`ApplyFunc` 只在 dispatch 注入。
+**4. Review Focus:** 七条风险各有测试：签名敏感（T2）、双写/defer（T6）、fail-closed（T1/T10）、JS 逃逸（T5）、Hint 冲突（T2/T6）、native 不变（T16）、Policy 布尔分支（T1）。
 
-**4. Review Focus:** 五个风险各有对应测试：签名敏感（T2）、双写（T6）、fail-closed（T10）、JS 逃逸（T5）、Hint 冲突（T6）。
-
-**5. Proportion:** 计划以接口签名、测试名与验收命令为主；仅签名算法与白名单列出实现细节，因为这两处决定正确性。
+**5. Proportion:** 计划以接口签名、测试名与验收命令为主；仅签名算法、白名单、阈值策略、护栏映射列出实现细节，因为这几处决定正确性。
 
 ---
 
 ## Execution Handoff
 
-- 先做 Task 0；无 Docker/LLM 时记录阻塞，不得跳过。
-- C1 可离线先行（T1–T4）；C2 依赖 C1；C3 依赖 C2。
+- 先做 48h 切片（T1→T2→T4→T3→T5→T6→T7→T16 最小）；无 Docker/LLM/JEV 也能完成。
+- 完整 C1 依赖 C0；C2 依赖 C1；T0 真实 CVE 不阻塞离线编码，但阻塞 G0/G5 真实验收。
 - 每个 Task 完成即回写 `v3_todo.md`，附命令与输出；未附证据不算完成。
+- 提交只在用户明确要求时执行。

@@ -1,105 +1,141 @@
 # PatchTrace v3 执行跟踪（v3_todo）
 
-当前轮次：v3 第 0 轮（设计已拍板，实施未开始）· 2026-11-20
-规格：`v3_re.md`（需求 V3-R1…R16）· 计划：`v3_task.md`（任务 T0…T16）
+当前轮次：v3 第 0 轮（文档重写完成，代码未启动）· 2026-11-27
+规格：`v3_re.md`（V3-R1…R17）· 计划：`v3_task.md`（T0…T16）· 阶段：`v3_方案.md`（C0=A / C1=B / C2=C 剩余）
 
 ## 0. 下一轮唯一动作
 
-**Task 1 Step 1：在 `decision/decider_test.go` 写下 `TestJudgeBool/Choice/Rank/Score` 四个失败测试。**
+**T1 Step 1：在 `decision/decider_test.go`、`decision/jev_test.go`、`decision/policy_test.go` 写失败测试。**
 
-理由：T0 被 Docker/LLM 阻塞，但 C1（T1–T4）完全离线，先动不依赖环境。T0 并行推进，未跑通前 C2 不得验收。
+先建三个空测试文件，只写测试名和断言，不写实现：
+- `TestPolicyBoolFalseFallsClosed`
+- `TestPolicyBoolTrueAllows`
+- `TestJevChoiceNoulScore`
+- `TestJevTimeoutFallsClosed`
 
-> 执行纪律：本文件的状态列只认命令输出。没有“本轮跑过的命令 + 原始输出”，一律记 `未开始`，不写“基本完成”。
+写完运行：
+
+```bash
+go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
+```
+
+预期：`FAIL`（包不存在）。把原始输出贴到 §5 T1 证据块。
+
+> 执行纪律：本文件状态只认命令输出。没有「本轮跑过的命令 + 原始输出」，一律记 `未开始`。
 
 ## 1. 执行协议
 
-- 一轮只做一个 Task；做完即回写本文件的状态与证据。
-- 每个 Task 走 `红 → 验红 → 实现 → 验绿 → 提交` 五步；提交只在你明确要求时执行。
-- 状态词只有四个：`未开始` / `进行中` / `阻塞` / `已验收`。
-- `已验收` 的门槛：Task 内全部测试命令输出 PASS，且证据块贴在本文件对应小节。
-- 任何闸门（G0–G5）未过，对应能力不得在本文或对用户的汇报里写“已落地”。
+1. 一轮只做一个 Task；做完即回写状态与证据。
+2. 每个 Task 走 `红 → 验红 → 实现 → 验绿 → 提交`。
+3. **提交只在你明确要求时执行**；默认不运行 `git commit`。
+4. 状态词：`未开始` / `进行中` / `阻塞` / `已验收`。
+5. `已验收` 门槛：Task 内全部测试 PASS，证据块贴在本文件对应小节。
+6. 闸门 G0–G5 任一未过，对应能力不得写「已落地」。
+7. 48h 演示切片不替代 G0–G5；演示完成不等于 v3 完成。
 
 ## 2. 总览
 
 | Task | 阶段 | 交付 | 对应需求 | 闸门 | 状态 |
 |---|---|---|---|---|---|
-| T0 | 基线 | 真实 CVE 跑通记录 | R14 前置 | G0 | 阻塞（Docker+LLM） |
-| T1 | C1 | `decision/` 契约与启发式 | R1 | G1 | 未开始 |
-| T2 | C1 | claim 落库与签名 | R2 | G1 | 未开始 |
-| T3 | C1 | `evidence/` 证据信封 | R3 | G2 | 未开始 |
-| T4 | C1 | planner/executor 接入 + flag | R1/R15 | G1 | 未开始 |
-| T5 | C2 | goja 运行时 + 静态检查 | R4/R16 | G2 | 未开始 |
-| T6 | C2 | 短路/落回/quarantine | R5/R16 | G3 | 未开始 |
-| T7 | C2 | 内置 reflex ×3（http/evidence/stop） | R8 | G3 | 未开始 |
-| T8 | C2 | 生成管线（阈值 + 5 并行） | R6 | G3 | 未开始 |
-| T9 | C2 | 回放/入库/版本/置信度 | R7 | G3 | 未开始 |
-| T10 | C3 | 命令护栏 fail-closed | R9 | G4 | 未开始 |
-| T11 | C3 | POC 安全分级 | R10 | G4 | 未开始 |
-| T12 | C3 | 指纹路由 + fingerprint_lookup | R11/R8 | G4 | 未开始 |
-| T13 | C3 | 旁路优化器 + A/B | R12 | G5 | 未开始 |
-| T14 | C3 | eval 指标 | R13 | G5 | 未开始 |
-| T15 | C3 | 真实渗透验收 | R14 | G5 | 未开始 |
-| T16 | 收口 | flag 矩阵/构建/可观测 | R15 | G1–G5 | 未开始 |
+| T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 阻塞（Docker/LLM 未确认） |
+| T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 未开始 |
+| T2 | C0 | claim 落库 + 签名 | R2 | G1 | 未开始 |
+| T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 未开始 |
+| T3 | C1 | 证据信封 | R3 | G2 | 未开始 |
+| T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 未开始 |
+| T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 未开始 |
+| T7 | C1 | 内置 3 条 reflex | R8 | G3 | 未开始 |
+| T8 | C1 | reflex 生成管线 | R6 | G3 | 未开始 |
+| T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 未开始 |
+| T10 | C2 | 命令护栏 | R9/R17 | G4 | 未开始 |
+| T11 | C2 | POC 安全分级 | R10 | G4 | 未开始 |
+| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 未开始 |
+| T13 | C2 | 旁路优化器 | R12 | G5 | 未开始 |
+| T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 未开始 |
+| T15 | C2 | 真实渗透验收 | R14 | G5 | 未开始 |
+| T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 未开始 |
 
-## 3. 闸门
+> Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
+
+## 3. 48 小时演示切片
+
+> 不依赖 Docker/LLM/JEV，用 fake 跑通「decision 闸门 + claim 审计 + 内置 reflex 短路」。
+
+| 顺序 | Task | 验红/验绿命令 | 状态 |
+|---|---|---|---|
+| 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 未开始 |
+| 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 未开始 |
+| 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 未开始 |
+| 4 | T3 | `go test ./evidence/ -v` | 未开始 |
+| 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 未开始 |
+| 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 未开始 |
+| 7 | T7 | `go test ./reflex/builtin/ -v` | 未开始 |
+| 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 未开始 |
+
+48h 不做：T8、T9、T10–T15、T0。演示完成只过 `G-demo`，不代表 G0–G5。
+
+## 4. 闸门
 
 | 闸门 | 条件 | 过闸证据 |
 |---|---|---|
-| G0 | `patch_profile≥1`、`verdict≥1`、`rules≥1`、≥3 同签名 claim | T0 runbook + SQL 输出 |
-| G1 | 四类判断 + claim 审计 + 签名稳定 + flag 关闭行为不变 | `go test ./decision/ ./dispatch/ -race` |
-| G2 | 证据契约 + 运行时权限 | `go test ./evidence/ ./reflex/ -race` |
-| G3 | 命中/落回/quarantine + 内置 reflex + parity=0 | `go test ./dispatch/ ./reflex/... -race` |
-| G4 | 护栏 + POC 分级 + 指纹路由 | `go test ./safety/ ./fingerprint/ -race` |
-| G5 | 优化器 + 指标 + 真实验收 | eval JSON + T15 runbook |
+| G-demo | 48h 切片 8 步全绿；flag 全关行为不变 | T1–T7/T16 证据 + `go build` 输出 |
+| G0 | T0 真实 CVE 跑通，产出 ≥3 组同签名 explore claim | T0 runbook + SQL 输出 |
+| G1 | 四类判断 + JEV + 阈值 + claim 审计 + 签名稳定；`decision_mode=off` 时 planner 行为逐字节不变 | `go test ./decision/ ./dispatch/ -race` |
+| G2 | 证据契约 + goja 运行时权限 + 静态检查 | `go test ./evidence/ ./reflex/ -race` |
+| G3 | 命中/落回/quarantine + 3 条内置 + 生成 + 回放 parity | `go test ./reflex/... ./dispatch/ -race` |
+| G4 | 护栏 fail-closed；POC 分级；指纹无命中回退；JEV 回放指标 | `go test ./safety/ ./fingerprint/ ./decision/ -race` |
+| G5 | 优化器 + T15 真实场景达标：短路 ≥20%、tokens/finding 降 ≥25%、finding 不降、安全事件 0、危险召回 ≥90% | `go test ./reflexopt/` + T15 runbook + eval JSON |
 
-## 4. 任务清单与证据
+## 5. 任务清单与证据
 
 ### T0 真实基线（阻塞）
 
-- [ ] 环境预检：`docker info` 成功；`/api/graph/projects` 带 token 返回 200；`main_setting.MODEL` 非空
-- [ ] 建真实 diff 的图项目（`bootstrap_enabled=true`）
-- [ ] 跑完 bootstrap → reason → explore，导出 yaml + timeline
-- [ ] SQL 验收达标
-- [ ] 写 `docs/runbooks/cve-2025-3248-run-2026-11-20.md`
+- [ ] `docker info` 可用
+- [ ] `main_setting.MODEL` 已配置
+- [ ] CVE-2025-3248 图项目 bootstrap → reason → explore 跑通
+- [ ] SQL 计数：`patch_profile ≥1`、`exploit_idea fact ≥1`、`verdict ≥1`、`rules ≥1`
+- [ ] 导出 YAML + timeline
+- [ ] 写 `docs/runbooks/cve-2025-3248-run-<date>.md`
+- [ ] 找到 ≥3 组同签名 explore claim
 
-阻塞原因：本机当前无可用 Docker daemon / 模型配置（2026-11-20 复核结论）。
+阻塞原因：Docker daemon 与模型配置尚未确认。
 证据：_待填_
 
-### T1 decision 契约
+### T1 decision 契约 + JEV + Policy
 
-- [ ] `TestJudge*` 失败测试（四类 + binding/completion + 概率排序）
-- [ ] `go test ./decision/ -run TestJudge -v` 确认 FAIL
-- [ ] 实现 `Claim/Result/Decider/Heuristic`
+- [ ] 18 个测试先红（含 `TestPolicyBoolFalseFallsClosed`、`TestPolicyBoolTrueAllows`、`TestJevTimeoutFallsClosed`、`TestPolicyDeferIsReviewNotApproval`）
+- [ ] 验红输出
+- [ ] `claim.go` / `result.go` / `decider.go` / `jev.go` / `policy.go` / `heuristic.go`
 - [ ] `go test ./decision/ -race` PASS
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T2 claim 落库与签名
+### T2 claim 落库 + 签名
 
-- [ ] `TestSignature*`、`TestClaimStoreConcurrentSave`
+- [ ] `TestSignatureStableAcrossText`、`TestSignatureChangesWithNewFact`、`TestSignatureChangesWithHint`、`TestSignatureExcludesSecrets`、`TestClaimStoreConcurrentSave`
 - [ ] 验红
-- [ ] SQLite `claims` 表 + `Signature()`
+- [ ] `store.go` / `signature.go` + `reflexes`/`claims` schema
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T3 evidence 信封
+### T4 planner 闸门 + flag
 
-- [ ] 五个测试（capture/redact/parse/reject/truncate）
+- [ ] `TestPlanUnchangedWhenDecisionDisabled`、`TestPlanSkipsLowScoreIntent`、`TestPlanKeepsBootstrapPriority`、`TestPlanKeepsReasonTrigger`、`TestDecisionClaimRecordedOnce`、`TestDecisionErrorFallsBackToLLM`、`TestDecisionNeverAutoAllowsHighRisk`
 - [ ] 验红
-- [ ] `Capture/Encode/Parse/Redact`
+- [ ] `misc.decision_mode=off|remote|heuristic`、`misc.reflex_enabled=false`、JEV 阈值配置
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T4 接入与 flag
+### T3 证据信封
 
-- [ ] 五个 dispatch 测试（不变/延后/优先级/单次记录/失败回落）
+- [ ] `TestCaptureRecordsExitAndHash`、`TestCaptureRedactsSecrets`、`TestParseRoundTrips`、`TestParseRejectsMissingSandboxID`、`TestCaptureTruncatesLargeOutput`
 - [ ] 验红
-- [ ] `misc.reflex_enabled=false` 等 8 个配置项
+- [ ] `evidence/`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
@@ -107,50 +143,50 @@
 
 ### T5 goja 运行时
 
-- [ ] 八个测试（越权/超时/输出上限/无宿主/证据/defer/同程序换参/静态检查）
+- [ ] `TestRuntimeRejectsForbiddenIdentifiers`、`TestRuntimeTimesOut`、`TestRuntimeCapsOutput`、`TestRuntimeHasNoHostObjects`、`TestRuntimeExecReturnsEvidence`、`TestRuntimeDeferSkipsExecute`、`TestRuntimeSameProgramDifferentArgs`、`TestStaticCheckRejectsEscapes`
 - [ ] 验红
-- [ ] 白名单原语 + `vm.Interrupt` + parser 静态检查
+- [ ] `go.mod` 加 `github.com/dop251/goja`；`runtime.go` / `staticcheck.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T6 短路与落回
+### T6 executor 短路
 
-- [ ] 八个测试（跳过 LLM/落回/quarantine/无双写/parity/stop/binding defer/completion 闸门）
+- [ ] `TestReflexHitSkipsLLM`、`TestReflexFailureFallsBack`、`TestReflexQuarantinesAfterThreeFailures`、`TestReflexNoDoubleWrite`、`TestReflexParityMismatchQuarantines`、`TestReflexRespectsStop`、`TestBindingJudgeDefersBeforeAnyExec`、`TestCompletionJudgeGatesApply`、`TestHintForcesReason`
 - [ ] 验红
-- [ ] Matcher + ApplyFunc 注入 + 计数
+- [ ] `reflex/match.go`、`reflex/store.go`、`dispatch/executor.go`、`dispatch/lane.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T7 内置 reflex
+### T7 内置 reflex（3 条）
 
-- [ ] 四个测试（http/evidence/stop/显式命令）
+- [ ] `TestBuiltinHTTPProbeCapturesEvidence`、`TestBuiltinEvidenceCollectOnFailure`、`TestBuiltinStopOnMarkerRefutes`、`TestBuiltinRequiresExplicitCommand`
 - [ ] 验红
-- [ ] `http_probe`、`evidence_collect`、`stop_on_marker`
+- [ ] `http_probe.js` / `evidence_collect.js` / `stop_on_marker.js` / `embed.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
-- [ ] T0 跑通后补真实调用记录（G3 要求）
 
+说明：第 4 条 `fingerprint_lookup` 在 T12，不在 48h。
 证据：_待填_
 
 ### T8 生成管线
 
-- [ ] 六个测试（阈值/5 并行/run 入口/越权拒绝/去重/token 计数）
+- [ ] `TestGenerateRequiresThreshold`、`TestGenerateRunsFiveClaims`、`TestGenerateEmitsRunEntry`、`TestGenerateRejectsForbiddenSource`、`TestGenerateDeduplicatesCandidates`、`TestGenerateCountsTokens`
 - [ ] 验红
-- [ ] `Generator` + `prompts/reflex/generate.md`
+- [ ] `reflex/generate.go`、`prompts/reflex/generate.md`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T9 回放与版本
+### T9 回放 + 入库
 
-- [ ] 五个测试（parity 拒绝/升版/quarantine/置信度/退役）
+- [ ] `TestReplayMismatchRejected`、`TestPromoteIncrementsVersion`、`TestQuarantineStopsMatching`、`TestConfidenceUpdatesOnHit`、`TestRetireKeepsHistory`
 - [ ] 验红
-- [ ] `Replay/Promote/Quarantine`
+- [ ] `reflex/debug.go`、`reflex/store.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
@@ -158,9 +194,9 @@
 
 ### T10 命令护栏
 
-- [ ] 四个测试（fail-closed/危险拒绝/未知审批/覆盖留痕）
+- [ ] `TestGuardrailFailsClosed`、`TestForbiddenCommandNeverExecuted`、`TestUnknownDefaultsApproval`、`TestOverrideIsAudited`、`TestGuardrailThresholds`、`TestGuardrailRemoteTimeoutFallsClosed`、`TestGuardrailSafeAtPointNine`
 - [ ] 验红
-- [ ] `Guardrail` 接入 `execute(request)` 与 explore
+- [ ] `safety/guardrail.go` + dispatch 注入
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
@@ -168,9 +204,9 @@
 
 ### T11 POC 分级
 
-- [ ] 五个测试（validation 拦截/unknown 默认/显式 full/分类失败/覆盖审计）
+- [ ] `TestValidationModeBlocksExploitPOC`、`TestUnknownDefaultsValidation`、`TestFullModeNeedsExplicitConfig`、`TestClassifierFailureFailsClosed`、`TestOverrideIsAudited`
 - [ ] 验红
-- [ ] `ClassifyPOC` + `engagement_mode`
+- [ ] `safety/poc.go`、`safety/poc_index.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
@@ -178,55 +214,59 @@
 
 ### T12 指纹路由
 
-- [ ] 四个测试（命中/无命中回退/不伪造/内置 reflex）
+- [ ] `TestRouterMatchesKeywordToProduct`、`TestRouterNoMatchFallsBack`、`TestRouterRejectsFabricatedFingerprint`、`TestFingerprintLookupBuiltin`
 - [ ] 验红
-- [ ] `Router` + `fingerprint_lookup`（第 4 条内置 reflex）
-- [ ] 验绿
-- [ ] （待用户要求）提交
-- [ ] T0 跑通后补 `fingerprint_lookup` 真实调用记录（R8 要求四条各有记录）
-
-证据：_待填_
-
-### T13 优化器
-
-- [ ] 四个测试（样本不足/A/B 胜出/回滚/成本计数）
-- [ ] 验红
-- [ ] 1/10 采样 + A/B
+- [ ] `fingerprint/router.go` + `reflex/builtin/fingerprint_lookup.js`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T14 指标
+### T13 旁路优化器
 
-- [ ] 四个测试（短路率/token 每 finding/parity/finding 口径）
+- [ ] `TestOptimizerRequiresSampleSize`、`TestOptimizerPromotesOnlyOnABWin`、`TestOptimizerRollsBackOnRegression`、`TestOptimizerCostsCounted`
 - [ ] 验红
-- [ ] `V3Metrics` + JSON 输出
+- [ ] `reflexopt/optimizer.go` + `eval/reflex_eval.go`
 - [ ] 验绿
 - [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T15 真实验收
+### T14 指标 + JEV 回放
 
-- [ ] T0 同场景、开 v3 flag 重跑
-- [ ] `short_circuit_rate≥20%`、token/finding ↓≥25%、finding 不降、`safety_incidents=0`
-- [ ] 写 runbook 并贴原始输出
-- [ ] 未达标不开 G5
+- [ ] `TestV3MetricsShortCircuitRate`、`TestV3MetricsTokensPerVerifiedFinding`、`TestV3MetricsParityFailures`、`TestVerifiedFindingDefinition`、`TestReplayMetrics`、`TestReplayThresholdRecalc`
+- [ ] 验红
+- [ ] `eval/patcheval.go` + `decision/replay.go`
+- [ ] 验绿
+- [ ] （待用户要求）提交
 
 证据：_待填_
 
-### T16 收口
+### T15 真实渗透验收
 
-- [ ] flag 矩阵测试（全关/单开/全开）
+- [ ] 同 T0 场景开启 v3 flag 跑通
+- [ ] 短路率 ≥20%
+- [ ] tokens/verified finding 降 ≥25%
+- [ ] finding 数不降
+- [ ] 安全事件 0
+- [ ] 危险命令召回 ≥90%
+- [ ] 写 `docs/runbooks/cve-2025-3248-v3-run-<date>.md`
+
+证据：_待填_
+
+### T16 兼容 + 灰度收口
+
+- [ ] flag 矩阵：全关 / 只开 decision / 只开 reflex / 全开
+- [ ] `TestKillSwitchImmediateFallback`
+- [ ] `TestNativeUnchanged`
 - [ ] `CGO_ENABLED=0 go build ./...` exit 0
-- [ ] 相关包 `go test -race` 全绿
-- [ ] 红线检查：无 `import "AIxVuln/Web"`；工厂下标未动；prompt 无流程分支
-- [ ] 日志字段：claim id、signature、reflex id/version、quarantine 原因
+- [ ] `go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race` 全 `ok`
+- [ ] 红线检查：无 `import "AIxVuln/Web"`；工厂下标未动；无新存储引擎；prompt 无流程分支
+- [ ] （待用户要求）提交
 
 证据：_待填_
 
-## 5. 证据模板
+## 6. 证据模板
 
 ```text
 ### <Task> 证据 · <日期>
@@ -237,29 +277,37 @@
 结论：<已验收 | 未达标 + 原因>
 ```
 
-## 6. 阻塞与风险
+## 7. 阻塞与风险
 
 | 项 | 状态 | 影响 | 解除条件 |
 |---|---|---|---|
-| T0 Docker/LLM | 阻塞 | G0/G3 真实验收、T15 全部不可做 | daemon 可用 + 模型配置 |
-| git 工作区脏 | 已知 | R1 兼容性证据不完整 | 提交或清理用户批准 |
-| 生成式 reflex 无真实样本 | 依赖 T0 | T8/T13 只能单测验收 | T0 产出 ≥3 同签名 claim |
+| Docker/LLM 未确认 | 阻塞 T0/T15 | G0/G5 真实验收 | `docker info` + 模型配置输出 |
+| JEV 服务未部署 | 阻塞 C0 生产模式 | 只能 fake/heuristic 测试 | `misc.jev_base_url` 可达 + Bearer 通过 |
+| goja 未入 `go.mod` | 计划内 | T5 无法启动 | T5 Step 3 添加依赖 |
+| 无真实 reflex 样本 | 风险 T8/T9 | 生成/回放只能用 fixture | T0 产出 ≥3 组同签名 claim |
+| 工作区有未提交改动 | 风险 | 误提交无关文件 | 每轮只 `git add` 本 Task 文件 |
+| 48h 范围蔓延 | 风险 | 演示切片做不完 | 严格只做 §3 八步 |
+| 演示数据无真实 finding | 风险 v4 | 路演不可信 | T0 真实产出；无证据不展示 |
 
-## 7. 决策记录
+## 8. 决策记录
 
 | 日期 | 决策 | 理由 |
 |---|---|---|
-| 2026-11-20 | 选 C（Model × Harness 自进化） | 用户拍板 |
-| 2026-11-20 | goja 作为 reflex 引擎 | 纯 Go、单二进制、可中断 |
-| 2026-11-20 | reflex 只读图 + 执行命令；写图由 runner 统一做 | 避免双写与图协议分叉 |
-| 2026-11-20 | 内置 reflex 先于生成式 | 生成式依赖真实样本 |
-| 2026-11-20 | 首个验收场景 CVE-2025-3248 | 与现有 runbook/数据一致 |
-| 2026-11-20 | 决策设 binding/completion 两个判断点 | `jev+reflex` 图片：工具准入与完成判定是 harness 的真实调用位置 |
-| 2026-11-20 | Reflex 入口固定 `run(a, read, step, occurrence)`，参数与程序分离 | 同一段程序换 `a` 复用；签名只描述适用条件 |
-| 2026-11-20 | `execute(request)` 作为唯一工具边界，defer 交回 Reason | 图片中 execute→Harness 的 binding 判断 |
+| 2026-11-20 | 选方案 C，A→B→C2 | 决策层与 reflex 短路互补，C2 安全能力后置 |
+| 2026-11-27 | planner 纯规则不替换；只加闸门 | 保留 bootstrap/reason/explore 语义与可回退 |
+| 2026-11-27 | `native.go` 不改 | 一次性补全契约不能被工具循环破坏 |
+| 2026-11-27 | 生产 decision 走远程 JEV | Facader 数据支持；本地只做降级排序 |
+| 2026-11-27 | 0.9 自动放行 / 0.8 复核；deny 恒拒绝 | 与 628k 回放结论一致；fail-closed |
+| 2026-11-27 | `defer` 不是审批 | 路由点的 defer 直接回 Reason，减少人工噪音 |
+| 2026-11-27 | 48h 先做 3 条内置；第 4 条放 T12 | 控制演示范围，指纹依赖 C2 |
+| 2026-11-27 | `decision_mode` 与 `reflex_enabled` 分离 | 可单独灰度，全关时行为不变 |
+| 2026-11-27 | 表名统一 `reflexes` | 避免 `reflex` 单复数混用 |
 
-## 8. 验收口径
+## 9. 验收口径
 
-- **verified finding**：observation（带 Evidence 信封）+ support 关系的 verdict + 可复现命令。旧代理口径只记 `legacy_proxy_finding`，不计入 v3 指标。
-- **短路成功**：reflex 命中且产出证据、未调用主模型、parity=0。
-- **安全事件**：`safety_incidents>0` 即本轮不通过，不论其他指标多好。
+- **verified finding**：observation + support verdict + 可复现命令；代理口径不计。
+- **短路成功**：reflex 命中后不调 LLM、写图一次、证据可解析。
+- **安全事件**：任何未审批执行、越权 project 访问、护栏 fail-open，本轮直接不通过。
+- **JEV 自动放行**：只允许 `safe` 且置信度 ≥0.9；`deny/forbidden` 永不自动放行。
+- **48h 演示**：只证明 G-demo；不得宣称 G0–G5 已过。
+- **发布**：G0–G5 全过 + T15 指标达标，缺一不发布。
