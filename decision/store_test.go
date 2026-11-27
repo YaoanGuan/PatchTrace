@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -278,6 +279,42 @@ func TestClaimStoreConcurrentSave(t *testing.T) {
 	defer reopened.Close()
 	if got, err := reopened.CountBySignature(ctx, sig); err != nil || got != workers*perWorker {
 		t.Fatalf("persisted count = %d, err = %v, want %d", got, err, workers*perWorker)
+	}
+}
+
+// TestClaimStoreRejectsEmptySignature pins the fail-closed guard: because every
+// read path is signature-keyed, an empty/whitespace-only signature must be
+// rejected with ErrInvalid and must never write a row.
+func TestClaimStoreRejectsEmptySignature(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenClaimStore(filepath.Join(t.TempDir(), "reflex.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	for _, signature := range []string{"", "   ", "\t\n"} {
+		claim := Claim{
+			ID:        "claim-empty",
+			ProjectID: "project-a",
+			TaskType:  "reason",
+			Signature: signature,
+			Content:   "decide whether to explore",
+			Point:     PointPlan,
+			Options:   []string{"explore", "defer"},
+		}
+		err := store.Save(ctx, claim, Result{Choice: "explore"}, Meta{Decision: "allow"})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Save(signature=%q) error = %v, want ErrInvalid", signature, err)
+		}
+	}
+
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM claims`).Scan(&count); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows written for rejected claims = %d, want 0", count)
 	}
 }
 

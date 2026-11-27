@@ -130,6 +130,11 @@ func (s *SQLiteClaimStore) Save(ctx context.Context, claim Claim, result Result,
 	if strings.TrimSpace(claim.ID) == "" {
 		return fmt.Errorf("%w: claim id is required", ErrInvalid)
 	}
+	// Every read path is signature-keyed; an empty signature would make the
+	// row silently unreachable, so fail closed instead of persisting it.
+	if strings.TrimSpace(claim.Signature) == "" {
+		return fmt.Errorf("%w: claim signature is required", ErrInvalid)
+	}
 
 	optionsJSON, err := json.Marshal(claim.Options)
 	if err != nil {
