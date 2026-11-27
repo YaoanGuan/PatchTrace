@@ -38,7 +38,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 | Task | 阶段 | 交付 | 对应需求 | 闸门 | 状态 |
 |---|---|---|---|---|---|
 | T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 阻塞（Docker/LLM 未确认） |
-| T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 未开始 |
+| T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 已验收 |
 | T2 | C0 | claim 落库 + 签名 | R2 | G1 | 未开始 |
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 未开始 |
 | T3 | C1 | 证据信封 | R3 | G2 | 未开始 |
@@ -63,7 +63,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 
 | 顺序 | Task | 验红/验绿命令 | 状态 |
 |---|---|---|---|
-| 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 未开始 |
+| 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 已验收 |
 | 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 未开始 |
 | 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 未开始 |
 | 4 | T3 | `go test ./evidence/ -v` | 未开始 |
@@ -103,13 +103,13 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 
 ### T1 decision 契约 + JEV + Policy
 
-- [ ] 18 个测试先红（含 `TestPolicyBoolFalseFallsClosed`、`TestPolicyBoolTrueAllows`、`TestJevTimeoutFallsClosed`、`TestPolicyDeferIsReviewNotApproval`）
-- [ ] 验红输出
-- [ ] `claim.go` / `result.go` / `decider.go` / `jev.go` / `policy.go` / `heuristic.go`
-- [ ] `go test ./decision/ -race` PASS
-- [ ] （待用户要求）提交
+- [x] 18 个测试先红（含 `TestPolicyBoolFalseFallsClosed`、`TestPolicyBoolTrueAllows`、`TestJevTimeoutFallsClosed`、`TestPolicyDeferIsReviewNotApproval`）
+- [x] 验红输出
+- [x] `claim.go` / `result.go` / `decider.go` / `jev.go` / `policy.go` / `heuristic.go`
+- [x] `go test ./decision/ -race` PASS
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./decision/ -race -count=1` → `ok AIxVuln/decision 3.242s`；提交 `5d339ba` + `8fc9c3d`；review 发现 2 Critical + 3 Important，fix round 1 全部 ADDRESSED。
 
 ### T2 claim 落库 + 签名
 
