@@ -46,6 +46,25 @@ var allDefaults = []configDefault{
 	// graph_lane_config is the dispatch.yaml path read when the lane is on.
 	{Section: "misc", Key: "graph_lane_config", Value: "dispatch.yaml"},
 
+	// v3 decision/reflex flags. Every capability is independently gated and
+	// defaults off, so baseline lane behavior is unchanged unless opted in.
+	// decision_mode selects the planner decision layer: off | remote | heuristic.
+	{Section: "misc", Key: "decision_mode", Value: "off"},
+	// jev_* configure the remote JEV judge used by the remote decision mode.
+	{Section: "misc", Key: "jev_base_url", Value: ""},
+	{Section: "misc", Key: "jev_api_key", Value: ""},
+	{Section: "misc", Key: "jev_allow_threshold", Value: "0.9"},
+	{Section: "misc", Key: "jev_review_threshold", Value: "0.8"},
+	// reflex_enabled gates the learned-shortcut closed loop.
+	{Section: "misc", Key: "reflex_enabled", Value: "false"},
+	{Section: "misc", Key: "reflex_generate_threshold", Value: "3"},
+	{Section: "misc", Key: "reflex_sample_rate", Value: "0.1"},
+	// Remaining v3 safety/routing flags.
+	{Section: "misc", Key: "guardrail_enabled", Value: "false"},
+	{Section: "misc", Key: "poc_safety_filter", Value: "false"},
+	{Section: "misc", Key: "fingerprint_router", Value: "false"},
+	{Section: "misc", Key: "engagement_mode", Value: "validation"},
+
 	// [skills] — local skill discovery roots
 	// Empty means "use runtime defaults": ./skills and <DATA_DIR>/skills.
 	{Section: "skills", Key: "SEARCH_PATHS", Value: ""},

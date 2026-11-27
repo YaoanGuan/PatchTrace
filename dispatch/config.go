@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"AIxVuln/decision"
+
 	yaml "github.com/goccy/go-yaml"
 )
 
@@ -46,6 +48,20 @@ type Config struct {
 	ExploreConcludeTimeout   time.Duration
 
 	PromptGroup string
+
+	// The decision gate is opt-in and additive. A nil Decider (the default,
+	// including decision_mode=off) keeps the planner on its pure rules; nothing
+	// below reads the other decision fields unless Decider is set.
+	//
+	// Decider may defer an explore decision for a low-value or high-risk
+	// intent. It never changes bootstrap or reason.
+	Decider decision.Decider
+	// ClaimStore is optional audit storage for plan decisions. A nil store
+	// disables recording; it never affects planning.
+	ClaimStore decision.ClaimStore
+	// Policy maps a decision Result onto allow/review/deny. The zero value uses
+	// the production defaults (allow >= 0.9, review >= 0.8).
+	Policy decision.Policy
 }
 
 // rawConfig mirrors dispatch.yaml. Pointer fields distinguish "key absent"

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"AIxVuln/decision"
 	"AIxVuln/dispatch/worker"
 	"AIxVuln/graph"
+	"AIxVuln/misc"
 
 	yaml "github.com/goccy/go-yaml"
 )
@@ -101,8 +103,13 @@ func (d *Dispatcher) planProject(ctx context.Context, p graph.Project) (Decision
 		}
 	}
 
-	// 3. Explore a claimable (open) ordinary intent.
+	// 3. Explore a claimable (open) ordinary intent. The optional decision gate
+	// runs after the pure rules: bootstrap and reason above are never gated,
+	// and a deferred intent is left open (not deleted) for a later tick.
 	if stats.OpenIntentID != "" {
+		if d.cfg.Decider != nil && !d.decideExplore(ctx, p, stats) {
+			return Decision{}, stats, false, nil
+		}
 		return Decision{
 			ProjectID: p.ID,
 			TaskType:  worker.TaskExplore,
@@ -111,6 +118,109 @@ func (d *Dispatcher) planProject(ctx context.Context, p graph.Project) (Decision
 	}
 
 	return Decision{}, stats, false, nil
+}
+
+// decideExplore runs the optional decision gate for the first open ordinary
+// intent and reports whether the original explore rule may proceed.
+//
+// The gate is additive and fail-safe by construction:
+//   - a decider error on an ordinary intent falls back to the original rules;
+//   - a decider error on a high-risk intent fails closed to review (defer);
+//   - a defer choice, deny, or any non-allow verdict defers the intent, which
+//     stays open (state unchanged) for a later tick;
+//   - a high-risk intent is never auto-allowed, whatever the result says.
+//
+// A claim is recorded at most once per call, and only when the decider actually
+// returned a result.
+func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, stats graphStats) bool {
+	claim := planClaim(p, stats)
+	highRisk := isHighRiskIntent(stats.OpenIntentType)
+
+	result, err := d.cfg.Decider.Judge(ctx, claim)
+	if err != nil {
+		// JEV unavailable: the original rules still apply to ordinary work,
+		// but a high-risk intent must never be auto-allowed.
+		return !highRisk
+	}
+
+	verdict := d.cfg.Policy.Decide(result)
+	if highRisk {
+		// Review, never auto-allow. At the planner point "review" means the
+		// intent is deferred back to Reason on a later tick.
+		verdict = decision.VerdictReview
+	}
+
+	if d.cfg.ClaimStore != nil {
+		meta := decision.Meta{
+			LatencyMS: result.LatencyMS,
+			Model:     result.Model,
+			Threshold: allowThreshold(d.cfg.Policy),
+			Decision:  string(verdict),
+			Outcome:   "plan",
+		}
+		if saveErr := d.cfg.ClaimStore.Save(ctx, claim, result, meta); saveErr != nil {
+			// Audit storage must never block scheduling.
+			misc.Warn("dispatch", fmt.Sprintf("plan claim audit for project %s: %v", p.ID, saveErr), nil)
+		}
+	}
+	return verdict == decision.VerdictAllow
+}
+
+// planClaim builds the closed plan-point claim for one open intent. Content and
+// features are structural; the signature ignores the human text.
+func planClaim(p graph.Project, stats graphStats) decision.Claim {
+	content := stats.OpenIntentContent
+	if content == "" {
+		content = stats.OpenIntentID
+	}
+	features := decision.Features{
+		FactCount:   stats.FactCount,
+		IntentCount: stats.OrdinaryIntents,
+		OpenIntents: stats.OpenIntents,
+		IntentClass: stats.OpenIntentType,
+	}
+	return decision.Claim{
+		ID:        fmt.Sprintf("%s:plan:%s", p.ID, stats.OpenIntentID),
+		ProjectID: p.ID,
+		TaskType:  "explore",
+		Signature: decision.Signature("explore", features),
+		Content:   "decide whether to explore intent: " + content,
+		Point:     decision.PointPlan,
+		// A routing point must always keep "defer": it means "hand back to
+		// Reason", never human approval.
+		Options: []string{"accept", "defer"},
+		Features: map[string]any{
+			"intent_class": stats.OpenIntentType,
+			"risk":         riskClass(stats.OpenIntentType),
+		},
+	}
+}
+
+// isHighRiskIntent reports whether an ordinary intent asks for an exploit-like
+// action that must always be reviewed rather than auto-allowed.
+func isHighRiskIntent(intentType string) bool {
+	switch strings.ToLower(strings.TrimSpace(intentType)) {
+	case "exploit_idea", "exploit", "poc", "attack":
+		return true
+	default:
+		return false
+	}
+}
+
+func riskClass(intentType string) string {
+	if isHighRiskIntent(intentType) {
+		return "high"
+	}
+	return "normal"
+}
+
+// allowThreshold mirrors decision.Policy's default without changing that
+// package: the zero value means the production 0.9 allow threshold.
+func allowThreshold(p decision.Policy) float64 {
+	if p.AllowThreshold > 0 {
+		return p.AllowThreshold
+	}
+	return 0.9
 }
 
 // graphStats is the small projection of the YAML export used by the decision
@@ -125,6 +235,10 @@ type graphStats struct {
 	OpenIntents int
 	// OpenIntentID is the first open ordinary intent, in export order.
 	OpenIntentID string
+	// OpenIntentType and OpenIntentContent describe that intent; the decision
+	// gate builds its claim from them.
+	OpenIntentType    string
+	OpenIntentContent string
 
 	// OrdinaryIntents counts every non-reserved intent regardless of state.
 	OrdinaryIntents int
@@ -150,6 +264,7 @@ type exportFact struct {
 
 type exportIntent struct {
 	ID      string   `yaml:"id"`
+	Type    string   `yaml:"type"`
 	Content string   `yaml:"content"`
 	From    []string `yaml:"from"`
 	State   string   `yaml:"state"`
@@ -203,6 +318,8 @@ func parseGraphStats(export string) (graphStats, error) {
 			stats.OpenIntents++
 			if stats.OpenIntentID == "" {
 				stats.OpenIntentID = in.ID
+				stats.OpenIntentType = strings.TrimSpace(in.Type)
+				stats.OpenIntentContent = strings.TrimSpace(in.Content)
 			}
 		}
 	}

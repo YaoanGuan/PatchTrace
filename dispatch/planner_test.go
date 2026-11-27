@@ -113,6 +113,8 @@ type intentFixture struct {
 	content string
 	creator string
 	from    []string
+	// typ is the exported intent type. Empty defaults to "inversion".
+	typ string
 }
 
 func originGoalFacts() []factFixture {
@@ -150,7 +152,11 @@ func projectExport(facts []factFixture, hintCount int, intents []intentFixture) 
 	} else {
 		b.WriteString("intents:\n")
 		for _, in := range intents {
-			fmt.Fprintf(&b, "- id: %s\n  type: inversion\n  content: %s\n  from:\n", in.id, in.content)
+			typ := in.typ
+			if typ == "" {
+				typ = "inversion"
+			}
+			fmt.Fprintf(&b, "- id: %s\n  type: %s\n  content: %s\n  from:\n", in.id, typ, in.content)
 			for _, from := range in.from {
 				fmt.Fprintf(&b, "  - %s\n", from)
 			}
