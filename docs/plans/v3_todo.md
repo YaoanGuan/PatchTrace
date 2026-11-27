@@ -39,7 +39,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 |---|---|---|---|---|---|
 | T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 阻塞（Docker/LLM 未确认） |
 | T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 已验收 |
-| T2 | C0 | claim 落库 + 签名 | R2 | G1 | 未开始 |
+| T2 | C0 | claim 落库 + 签名 | R2 | G1 | 已验收 |
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 未开始 |
 | T3 | C1 | 证据信封 | R3 | G2 | 未开始 |
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 未开始 |
@@ -64,7 +64,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 | 顺序 | Task | 验红/验绿命令 | 状态 |
 |---|---|---|---|
 | 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 已验收 |
-| 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 未开始 |
+| 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 已验收 |
 | 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 未开始 |
 | 4 | T3 | `go test ./evidence/ -v` | 未开始 |
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 未开始 |
@@ -113,13 +113,13 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 
 ### T2 claim 落库 + 签名
 
-- [ ] `TestSignatureStableAcrossText`、`TestSignatureChangesWithNewFact`、`TestSignatureChangesWithHint`、`TestSignatureExcludesSecrets`、`TestClaimStoreConcurrentSave`
-- [ ] 验红
-- [ ] `store.go` / `signature.go` + `reflexes`/`claims` schema
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestSignatureStableAcrossText`、`TestSignatureChangesWithNewFact`、`TestSignatureChangesWithHint`、`TestSignatureExcludesSecrets`、`TestClaimStoreConcurrentSave`
+- [x] 验红
+- [x] `store.go` / `signature.go` + `reflexes`/`claims` schema
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./decision/ -race -count=1` → `ok AIxVuln/decision 3.585s`；提交 `1648f44` + `65ef452`；review 1 Important（空签名）已修复。
 
 ### T4 planner 闸门 + flag
 
