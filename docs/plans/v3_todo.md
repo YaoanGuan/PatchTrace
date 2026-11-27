@@ -40,7 +40,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 | T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 阻塞（Docker/LLM 未确认） |
 | T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 已验收 |
 | T2 | C0 | claim 落库 + 签名 | R2 | G1 | 已验收 |
-| T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 未开始 |
+| T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 已验收 |
 | T3 | C1 | 证据信封 | R3 | G2 | 未开始 |
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 未开始 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 未开始 |
@@ -65,7 +65,7 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 |---|---|---|---|
 | 1 | T1 | `go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v` | 已验收 |
 | 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 已验收 |
-| 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 未开始 |
+| 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 已验收 |
 | 4 | T3 | `go test ./evidence/ -v` | 未开始 |
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 未开始 |
 | 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 未开始 |
@@ -123,13 +123,13 @@ go test ./decision/ -run 'TestJudge|TestJev|TestPolicy' -v
 
 ### T4 planner 闸门 + flag
 
-- [ ] `TestPlanUnchangedWhenDecisionDisabled`、`TestPlanSkipsLowScoreIntent`、`TestPlanKeepsBootstrapPriority`、`TestPlanKeepsReasonTrigger`、`TestDecisionClaimRecordedOnce`、`TestDecisionErrorFallsBackToLLM`、`TestDecisionNeverAutoAllowsHighRisk`
-- [ ] 验红
-- [ ] `misc.decision_mode=off|remote|heuristic`、`misc.reflex_enabled=false`、JEV 阈值配置
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestPlanUnchangedWhenDecisionDisabled`、`TestPlanSkipsLowScoreIntent`、`TestPlanKeepsBootstrapPriority`、`TestPlanKeepsReasonTrigger`、`TestDecisionClaimRecordedOnce`、`TestDecisionErrorFallsBackToLLM`、`TestDecisionNeverAutoAllowsHighRisk`
+- [x] 验红
+- [x] `misc.decision_mode=off|remote|heuristic`、`misc.reflex_enabled=false`、JEV 阈值配置
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./dispatch/ ./decision/ -race -count=1` → `ok dispatch 2.312s`、`ok decision 3.676s`；提交 `b124669` + `79bacab` + `4ab9047`；review 2 轮，defer 会一次交回 Reason 并带失败重试。
 
 ### T3 证据信封
 
