@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -370,34 +371,109 @@ func executeTool(ctx context.Context, vm *goja.Runtime, r *Runtime, st *runState
 }
 
 // readFileValue implements readFile(path): resolve against the workdir, refuse
-// escapes, and cap the returned content.
+// escapes, and cap the returned content without loading an oversized file.
 func readFileValue(vm *goja.Runtime, workdir string, maxOutput int, call goja.FunctionCall) goja.Value {
 	raw := call.Argument(0).String()
 	path, err := resolveWithin(workdir, raw)
 	if err != nil {
 		panic(vm.NewTypeError("reflex: readFile: %s", err.Error()))
 	}
-	data, err := os.ReadFile(path)
+	content, err := readBounded(path, maxOutput)
 	if err != nil {
 		panic(vm.NewTypeError("reflex: readFile: %s", err.Error()))
 	}
-	capped, _ := capText(string(data), maxOutput)
-	return vm.ToValue(capped)
+	return vm.ToValue(content)
 }
 
-// resolveWithin resolves path against workdir and rejects any result that
-// escapes it after cleaning. Symlinks are not resolved; the check is lexical.
+// resolveWithin resolves path against workdir and rejects any result whose real
+// location escapes the real workdir. Both the root and the target are resolved
+// with EvalSymlinks so a symlink inside the workdir cannot expose a file
+// outside it. A missing target cannot be resolved; it falls back to the cleaned
+// lexical path so the subsequent open reports the real error.
 func resolveWithin(workdir, path string) (string, error) {
 	base := filepath.Clean(workdir)
 	target := filepath.Clean(filepath.Join(base, path))
+
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		// Missing target: it cannot be resolved. Keep the lexical check and
+		// let the subsequent open report the real error.
+		if err := checkWithin(base, target); err != nil {
+			return "", err
+		}
+		return target, nil
+	}
+
+	realBase := base
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		realBase = resolved
+	}
+	if err := checkWithin(realBase, realTarget); err != nil {
+		return "", err
+	}
+	return realTarget, nil
+}
+
+// checkWithin rejects target when it is not base or a descendant of base.
+func checkWithin(base, target string) error {
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
-		return "", fmt.Errorf("resolve path: %w", err)
+		return fmt.Errorf("resolve path: %w", err)
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path escapes workdir")
+		return fmt.Errorf("path escapes workdir")
 	}
-	return target, nil
+	return nil
+}
+
+// readBounded opens path and reads at most O(maxOutput) bytes. For files larger
+// than the budget it keeps the head and tail halves plus a marker, never the
+// middle, so a multi-megabyte file cannot force a whole-file allocation.
+func readBounded(path string, maxOutput int) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	size := info.Size()
+
+	if maxOutput <= 0 {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	}
+
+	if size > int64(maxOutput) {
+		half := maxOutput / 2
+		head := make([]byte, half)
+		if half > 0 {
+			if _, err := io.ReadFull(f, head); err != nil {
+				return "", err
+			}
+		}
+		tail := make([]byte, half)
+		if half > 0 {
+			if _, err := f.ReadAt(tail, size-int64(half)); err != nil {
+				return "", err
+			}
+		}
+		removed := size - int64(2*half)
+		return string(head) + fmt.Sprintf("\n...[truncated %d bytes]...\n", removed) + string(tail), nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxOutput)+1))
+	if err != nil {
+		return "", err
+	}
+	capped, _ := capText(string(data), maxOutput)
+	return capped, nil
 }
 
 // capText keeps the head and tail of s up to limit bytes, inserting a marker

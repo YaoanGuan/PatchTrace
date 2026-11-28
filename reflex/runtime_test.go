@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -301,5 +302,93 @@ func TestStaticCheckRejectsEscapes(t *testing.T) {
 	}
 	if err := StaticCheck(`function run( {`); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("parse error = %v, want ErrInvalid", err)
+	}
+}
+
+// TestRuntimeReadFileRejectsSymlinkEscape verifies that readFile resolves
+// symbolic links and refuses a link inside the workdir that points outside it,
+// while a normal relative file still reads.
+func TestRuntimeReadFileRejectsSymlinkEscape(t *testing.T) {
+	workdir := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(workdir, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(workdir, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &Runtime{DefaultTimeout: time.Second}
+	in := Input{ProjectID: "proj", SandboxID: "sandbox", Workdir: workdir, Timeout: time.Second}
+	ctx := context.Background()
+
+	for _, path := range []string{"link", "dirlink/secret.txt"} {
+		out, err := rt.Run(ctx, `function run(a) { finish(readFile('`+path+`')); }`, in)
+		if err == nil {
+			t.Fatalf("readFile(%q) followed an escaping symlink; fact=%q", path, out.Fact)
+		}
+		if strings.Contains(out.Fact, "TOP-SECRET") {
+			t.Fatalf("readFile(%q) leaked host content: %q", path, out.Fact)
+		}
+	}
+
+	out, err := rt.Run(ctx, `function run(a) { finish(readFile('ok.txt')); }`, in)
+	if err != nil {
+		t.Fatalf("normal relative file failed: %v", err)
+	}
+	if out.Fact != "ok" {
+		t.Fatalf("normal relative file fact = %q", out.Fact)
+	}
+}
+
+// TestRuntimeReadFileBoundsAllocation verifies that a large file is capped
+// without reading the whole file into memory. It checks the returned length and
+// a coarse allocation bound (the file is far larger than the budget).
+func TestRuntimeReadFileBoundsAllocation(t *testing.T) {
+	const (
+		fileSize = 16 << 20
+		maxOut   = 64
+	)
+	workdir := t.TempDir()
+	big := filepath.Join(workdir, "big.txt")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(fileSize); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &Runtime{MaxOutput: maxOut, DefaultTimeout: time.Second}
+	in := Input{ProjectID: "proj", SandboxID: "sandbox", Workdir: workdir, Timeout: time.Second}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out, err := rt.Run(context.Background(), `function run(a) { finish(readFile('big.txt')); }`, in)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out.Fact, "truncated") {
+		t.Fatalf("large file not truncated: %d bytes", len(out.Fact))
+	}
+	// Head/tail budget plus one marker line, with a little slack.
+	if len(out.Fact) > maxOut+64 {
+		t.Fatalf("readFile result = %d bytes, want <= %d", len(out.Fact), maxOut+64)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Fatalf("readFile allocated %d bytes for a %d-byte file; want O(maxOutput)", allocated, fileSize)
 	}
 }
