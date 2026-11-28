@@ -65,6 +65,13 @@ const astPkgPath = "github.com/dop251/goja/ast"
 //
 // It returns ErrForbidden for a forbidden identifier and ErrInvalid for a
 // parse error or a missing entry point. Both are wrapped.
+//
+// Accepted defense-in-depth residual: a property name assembled at runtime
+// (for example `o["con" + "structor"]`) is invisible to this AST walk. The
+// runtime never exposes host objects (inputs are JSON-copied, primitives are
+// closures) and native code is not available, so that route reaches only
+// plain JS built-ins. This bypass is accepted; do not treat the static screen
+// as the sole boundary.
 func StaticCheck(src string) error {
 	prog, err := parser.ParseFile(nil, "reflex.js", src, 0)
 	if err != nil {

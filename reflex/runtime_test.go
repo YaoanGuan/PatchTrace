@@ -2,6 +2,9 @@ package reflex
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -302,6 +305,125 @@ func TestStaticCheckRejectsEscapes(t *testing.T) {
 	}
 	if err := StaticCheck(`function run( {`); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("parse error = %v, want ErrInvalid", err)
+	}
+}
+
+// TestRuntimeSanitizesScriptInputs verifies that Args and Occurrence reach the
+// VM as plain JSON copies, not as write-through host objects: a script cannot
+// mutate caller state, and the mutation does not persist into a second run.
+// Inputs that cannot be represented as JSON are rejected as ErrInvalid.
+func TestRuntimeSanitizesScriptInputs(t *testing.T) {
+	rt := &Runtime{DefaultTimeout: time.Second}
+	ctx := context.Background()
+
+	// The program reports whether a previous run's mutation leaked in, then
+	// attempts to mutate both host-supplied objects.
+	src := `function run(a, read, step, occurrence) {
+		var leaked = a.mutated === true || occurrence.touched === true;
+		a.mutated = true;
+		occurrence.touched = true;
+		finish(leaked ? 'leaked' : a.mode);
+	}`
+
+	in := testInput(t)
+	in.Args = map[string]any{"mode": "original", "nested": map[string]any{"k": "v"}}
+	in.Occurrence = map[string]any{"reason": "trigger"}
+
+	for i := 0; i < 2; i++ {
+		out, err := rt.Run(ctx, src, in)
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if out.Fact != "original" {
+			t.Fatalf("run %d: script saw %q, want the original args", i, out.Fact)
+		}
+		if _, ok := in.Args["mutated"]; ok {
+			t.Fatalf("run %d: script mutated caller Args: %#v", i, in.Args)
+		}
+		if _, ok := in.Occurrence["touched"]; ok {
+			t.Fatalf("run %d: script mutated caller Occurrence: %#v", i, in.Occurrence)
+		}
+		if in.Args["mode"] != "original" {
+			t.Fatalf("run %d: caller Args changed: %#v", i, in.Args)
+		}
+		nested, ok := in.Args["nested"].(map[string]any)
+		if !ok || nested["k"] != "v" {
+			t.Fatalf("run %d: caller nested Args changed: %#v", i, in.Args["nested"])
+		}
+	}
+
+	in.Args = map[string]any{"bad": make(chan int)}
+	if _, err := rt.Run(ctx, `function run(a) { finish('ok'); }`, in); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("non-JSON Args = %v, want ErrInvalid", err)
+	}
+}
+
+// TestRuntimeCapsFinishFact verifies that finish() applies the same head/tail
+// output budget as streams and readFile, so a huge fact cannot exhaust memory
+// or flood graph/prompt state.
+func TestRuntimeCapsFinishFact(t *testing.T) {
+	const maxOut = 64
+	rt := &Runtime{MaxOutput: maxOut, DefaultTimeout: time.Second}
+
+	out, err := rt.Run(context.Background(),
+		`function run(a) { finish('A'.repeat(1000000)); }`, testInput(t))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out.Fact, "truncated") {
+		t.Fatalf("fact missing truncation marker: %d bytes", len(out.Fact))
+	}
+	// Head/tail budget plus one marker line, with a little slack.
+	if len(out.Fact) > maxOut+64 {
+		t.Fatalf("fact = %d bytes, want <= %d", len(out.Fact), maxOut+64)
+	}
+}
+
+// canonicalDigest independently recomputes the canonical evidence output
+// digest, mirroring evidence's fixed struct so the test does not depend on
+// reflex's private helper.
+func canonicalDigest(exitCode int, stdout, stderr string) string {
+	payload := struct {
+		ExitCode int    `json:"exit_code"`
+		Stdout   string `json:"stdout"`
+		Stderr   string `json:"stderr"`
+	}{exitCode, stdout, stderr}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// TestRuntimeEvidenceHashCoversTruncatedOutput verifies that when the runtime
+// truncates a stream after evidence.Capture, Outcome.Evidence.OutputHash is
+// recomputed over the stored (truncated) exit code/stdout/stderr.
+func TestRuntimeEvidenceHashCoversTruncatedOutput(t *testing.T) {
+	const bigLen = 4096
+	big := strings.Repeat("A", bigLen)
+	rt := &Runtime{
+		MaxOutput:      64,
+		DefaultTimeout: time.Second,
+		Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+			return big, "err", 3, nil
+		},
+	}
+
+	out, err := rt.Run(context.Background(),
+		`function run(a) { execute({name: 'bash', arguments: {command: 'cat big'}}); }`, testInput(t))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !out.Evidence.Truncated {
+		t.Fatal("evidence must be marked truncated")
+	}
+	want := canonicalDigest(out.Evidence.ExitCode, out.Evidence.Stdout, out.Evidence.Stderr)
+	if out.Evidence.OutputHash != want {
+		t.Fatalf("OutputHash = %q, want digest over stored output %q", out.Evidence.OutputHash, want)
+	}
+	if out.Evidence.OutputHash == canonicalDigest(3, big, "err") {
+		t.Fatal("OutputHash was not recomputed after runtime truncation")
 	}
 }
 

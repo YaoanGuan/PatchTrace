@@ -223,14 +223,40 @@ func runProgram(vm *goja.Runtime, prog *goja.Program, in Input) error {
 
 	argA := goja.Undefined()
 	if in.Args != nil {
-		argA = vm.ToValue(in.Args)
+		clean, err := sanitizeInputValue(in.Args)
+		if err != nil {
+			return err
+		}
+		argA = vm.ToValue(clean)
 	}
 	occurrence := goja.Undefined()
 	if in.Occurrence != nil {
-		occurrence = vm.ToValue(in.Occurrence)
+		clean, err := sanitizeInputValue(in.Occurrence)
+		if err != nil {
+			return err
+		}
+		occurrence = vm.ToValue(clean)
 	}
 	_, err := runFn(goja.Undefined(), argA, vm.ToValue(in.Read), vm.ToValue(in.Step), occurrence)
 	return err
+}
+
+// sanitizeInputValue deep-copies a host value into JSON-compatible data before
+// it is exposed to the VM. goja's ToValue wraps Go maps and structs as live
+// host objects: assignments write through to the caller's map, and exported
+// fields and methods become reachable from the script. Marshalling and
+// re-unmarshalling yields plain JS values with no host identity, closing that
+// boundary. A value that cannot be represented as JSON is ErrInvalid.
+func sanitizeInputValue(v any) (any, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("%w: script input is not JSON-serialisable: %v", ErrInvalid, err)
+	}
+	var clean any
+	if err := json.Unmarshal(data, &clean); err != nil {
+		return nil, fmt.Errorf("%w: script input is not JSON-serialisable: %v", ErrInvalid, err)
+	}
+	return clean, nil
 }
 
 // installPrimitives binds execute/readFile/log/stop/finish onto the VM. These
@@ -279,7 +305,9 @@ func installPrimitives(ctx context.Context, vm *goja.Runtime, r *Runtime, st *ru
 		return goja.Undefined()
 	})
 	vm.Set("finish", func(call goja.FunctionCall) goja.Value {
-		out.Fact = fmt.Sprint(call.Argument(0))
+		// Reuse the stream budget so a reflex cannot return a multi-megabyte
+		// fact into graph/prompt state.
+		out.Fact, _ = capText(fmt.Sprint(call.Argument(0)), maxOutput)
 		st.markIntentional(nil)
 		vm.Interrupt(interruptSentinel{})
 		return goja.Undefined()
