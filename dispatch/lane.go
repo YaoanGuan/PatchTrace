@@ -182,7 +182,7 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 			runner.SandboxID = NewTaskManagerResolver()
 		}
 		if runner.ApplyBinder == nil && runner.Apply == nil {
-			runner.ApplyBinder = NewReflexApply(client, store)
+			runner.ApplyBinder = NewReflexApply(client)
 		}
 		cfg.Reflex = &runner
 	}

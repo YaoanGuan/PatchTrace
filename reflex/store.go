@@ -192,7 +192,7 @@ func (s *Store) Active(ctx context.Context, signature string) (*Reflex, error) {
 		return nil, err
 	}
 	if strings.TrimSpace(signature) == "" {
-		return nil, nil
+		return nil, fmt.Errorf("%w: signature is required", ErrInvalid)
 	}
 	row := s.db.QueryRowContext(ctx, `SELECT `+reflexColumns+`
 		FROM reflexes WHERE signature = ? AND status = 'active'
@@ -212,8 +212,12 @@ func (s *Store) Get(ctx context.Context, reflexID string) (*Reflex, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
+	id := strings.TrimSpace(reflexID)
+	if id == "" {
+		return nil, fmt.Errorf("%w: reflex id is required", ErrInvalid)
+	}
 	row := s.db.QueryRowContext(ctx, `SELECT `+reflexColumns+`
-		FROM reflexes WHERE id = ?`, strings.TrimSpace(reflexID))
+		FROM reflexes WHERE id = ?`, id)
 	r, err := scanReflex(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

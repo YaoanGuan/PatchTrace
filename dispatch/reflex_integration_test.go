@@ -237,7 +237,6 @@ func (f *reflexFixture) newHarness(t *testing.T, source string) *reflexHarness {
 			return "sandbox-1", nil
 		},
 		Workdir: t.TempDir(),
-		Store:   f.store,
 	}
 
 	cfg := executorConfig(4, 4, 4)
@@ -262,24 +261,6 @@ func (h *reflexHarness) run(t *testing.T, dec Decision, p graph.Project) {
 	h.executor.Wait()
 }
 
-func firstEvidenceRecord(t *testing.T, f *reflexFixture) evidence.Record {
-	t.Helper()
-	nodes, err := f.gstore.Nodes(f.ctx, f.project.ID)
-	if err != nil {
-		t.Fatalf("Nodes: %v", err)
-	}
-	for _, n := range nodes {
-		if n.Kind != "fact" {
-			continue
-		}
-		if rec, ok, err := evidence.Parse(n.Content); ok && err == nil {
-			return rec
-		}
-	}
-	t.Fatal("no fact carries an aix-evidence block")
-	return evidence.Record{}
-}
-
 func (h *reflexHarness) recordOutcome(_ context.Context, _ graph.Project, out reflex.Outcome) error {
 	h.applyCalls.Add(1)
 	h.applied = append(h.applied, out)
@@ -297,7 +278,8 @@ func TestReflexHitSkipsLLM(t *testing.T) {
 		execute({name: 'bash', arguments: {command: 'probe'}});
 		finish('reflex found the marker');
 	}`)
-	h.runner.ApplyBinder = NewReflexApply(f.client, f.gstore)
+	before := f.factCount(t)
+	h.runner.ApplyBinder = NewReflexApply(f.client)
 
 	h.run(t, f.dec, f.project)
 
@@ -318,9 +300,21 @@ func TestReflexHitSkipsLLM(t *testing.T) {
 	if intent.To == nil {
 		t.Fatal("reflex success did not conclude the intent")
 	}
-	rec := firstEvidenceRecord(t, f)
+	// The conclusion fact (intent.To) must be the only new fact and must carry
+	// the parseable evidence block itself.
+	concluded, err := f.gstore.GetNode(f.ctx, f.project.ID, *intent.To)
+	if err != nil {
+		t.Fatalf("GetNode(conclusion): %v", err)
+	}
+	rec, found, err := evidence.Parse(concluded.Content)
+	if err != nil || !found {
+		t.Fatalf("evidence.Parse(conclusion) = %+v/%v/%v, want the evidence block", rec, found, err)
+	}
 	if rec.Command != "probe" || rec.SandboxID != "sandbox-1" || rec.OutputHash == "" {
 		t.Fatalf("evidence record = %+v, want the sandbox probe with a hash", rec)
+	}
+	if after := f.factCount(t); after != before+1 {
+		t.Fatalf("fact count after the hit = %d, want %d (exactly the conclusion)", after, before+1)
 	}
 
 	stored, err := f.store.Get(f.ctx, "r1")
@@ -336,6 +330,9 @@ func TestReflexHitSkipsLLM(t *testing.T) {
 	}
 	if len(runs) != 1 || !runs[0].Success || runs[0].EvidenceHash == "" {
 		t.Fatalf("reflex_runs = %+v, want one successful run with evidence", runs)
+	}
+	if runs[0].EvidenceHash != rec.OutputHash {
+		t.Fatalf("run evidence hash = %q, want the concluded block's %q", runs[0].EvidenceHash, rec.OutputHash)
 	}
 }
 
@@ -414,7 +411,7 @@ func TestReflexNoDoubleWrite(t *testing.T) {
 	var bound reflex.ApplyFunc
 	var outcome reflex.Outcome
 	h.runner.ApplyBinder = func(reflexID, intentID string) reflex.ApplyFunc {
-		bound = NewReflexApply(f.client, f.gstore)(reflexID, intentID)
+		bound = NewReflexApply(f.client)(reflexID, intentID)
 		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
 			h.applyCalls.Add(1)
 			outcome = out
@@ -434,11 +431,137 @@ func TestReflexNoDoubleWrite(t *testing.T) {
 		t.Fatalf("Apply calls = %d, want 1", got)
 	}
 	before := f.factCount(t)
-	if err := bound(context.Background(), f.project, outcome); err != nil {
-		t.Fatalf("bound Apply retry = %v, want nil (already handled)", err)
+	if err := bound(context.Background(), f.project, outcome); !errors.Is(err, reflex.ErrAlreadyClaimed) {
+		t.Fatalf("bound Apply retry = %v, want reflex.ErrAlreadyClaimed", err)
 	}
 	if after := f.factCount(t); after != before {
 		t.Fatalf("facts after retry = %d, want %d (a second Apply must not write)", after, before)
+	}
+}
+
+// TestReflexConcurrentStartsRunOnce pins the in-process reservation: when two
+// executor starts race for the same open intent, the reflex program and the
+// apply run exactly once and the winner writes the only fact. A duplicate
+// explore decision must not produce a second run or a false hit.
+func TestReflexConcurrentStartsRunOnce(t *testing.T) {
+	f := newReflexFixture(t)
+	h := f.newHarness(t, `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('reflex found the marker');
+	}`)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	h.runner.Runtime.Exec = func(context.Context, string, string, string, time.Duration) (string, string, int, error) {
+		h.execCalls.Add(1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return "reflex observed output\n", "", 0, nil
+	}
+
+	var applies atomic.Int32
+	h.runner.ApplyBinder = func(reflexID, intentID string) reflex.ApplyFunc {
+		bound := NewReflexApply(f.client)(reflexID, intentID)
+		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
+			applies.Add(1)
+			return bound(ctx, p, out)
+		}
+	}
+
+	before := f.factCount(t)
+	if !h.executor.Start(context.Background(), f.dec, f.project) {
+		t.Fatal("first Start rejected the decision")
+	}
+	<-entered
+	if !h.executor.Start(context.Background(), f.dec, f.project) {
+		t.Fatal("second Start rejected the decision")
+	}
+	// The second run must return immediately because the reservation is held.
+	// Once its in-flight count is gone, the duplicate has fully backed off.
+	deadline := time.Now().Add(5 * time.Second)
+	for h.executor.InFlight() > 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := h.executor.InFlight(); got != 1 {
+		close(release)
+		h.executor.Wait()
+		t.Fatalf("in-flight after the duplicate start = %d, want 1 (the duplicate must not run)", got)
+	}
+	close(release)
+	h.executor.Wait()
+
+	if got := h.execCalls.Load(); got != 1 {
+		t.Fatalf("sandbox exec calls = %d, want 1 (Runtime.Run once)", got)
+	}
+	if got := applies.Load(); got != 1 {
+		t.Fatalf("Apply calls = %d, want 1", got)
+	}
+	if got := h.driver.executes.Load(); got != 0 {
+		t.Fatalf("worker Execute ran %d times, want 0", got)
+	}
+	if got := h.fallbackCalls.Load(); got != 0 {
+		t.Fatalf("LLM fallback = %d, want 0", got)
+	}
+	stored, err := f.store.Get(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get reflex: %v", err)
+	}
+	if stored.Hits != 1 {
+		t.Fatalf("hit_count = %d, want 1", stored.Hits)
+	}
+	runs, err := f.store.ListRuns(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || !runs[0].Success {
+		t.Fatalf("reflex_runs = %+v, want exactly one successful run", runs)
+	}
+	if after := f.factCount(t); after != before+1 {
+		t.Fatalf("fact count = %d, want %d (exactly one conclusion)", after, before+1)
+	}
+}
+
+// TestReflexClaimConflictRecordsFailure pins the losing-writer contract: an
+// apply whose intent was already claimed by another worker records a failed run
+// and must never count as a hit or quarantine the reflex.
+func TestReflexClaimConflictRecordsFailure(t *testing.T) {
+	f := newReflexFixture(t)
+	h := f.newHarness(t, `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('reflex found the marker');
+	}`)
+	h.runner.ApplyBinder = NewReflexApply(f.client)
+
+	if _, err := f.client.ClaimIntent(f.ctx, f.project.ID, f.intentID, "other-worker", time.Minute); err != nil {
+		t.Fatalf("pre-claim intent: %v", err)
+	}
+	before := f.factCount(t)
+
+	h.run(t, f.dec, f.project)
+
+	if got := h.fallbackCalls.Load(); got != 0 {
+		t.Fatalf("LLM fallback = %d, want 0 (the intent is held by the winner)", got)
+	}
+	if got := h.driver.executes.Load(); got != 0 {
+		t.Fatalf("worker Execute ran %d times, want 0", got)
+	}
+	stored, err := f.store.Get(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get reflex: %v", err)
+	}
+	if stored.Hits != 0 || stored.Fails != 0 {
+		t.Fatalf("reflex counters = hits %d fails %d, want 0/0", stored.Hits, stored.Fails)
+	}
+	runs, err := f.store.ListRuns(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Success || runs[0].Error != "claim conflict" {
+		t.Fatalf("reflex_runs = %+v, want one failed claim-conflict run", runs)
+	}
+	if after := f.factCount(t); after != before {
+		t.Fatalf("fact count = %d, want %d (a losing writer writes nothing)", after, before)
 	}
 }
 

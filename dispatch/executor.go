@@ -70,7 +70,11 @@ type Executor struct {
 	inFlight    int
 	projectRuns map[string]int
 	workerRuns  map[string]int
-	wg          sync.WaitGroup
+	// reflexRuns reserves an in-flight reflex for projectID+"\x00"+intentID so
+	// duplicate explore decisions cannot run the same program twice. The server
+	// protocol is single-dispatcher, so an in-process reservation is sufficient.
+	reflexRuns map[string]struct{}
+	wg         sync.WaitGroup
 }
 
 // NewExecutor builds the production executor: every decision runs through the
@@ -104,6 +108,7 @@ func newExecutor(cfg Config, client graphserver.Client, registry *worker.Registr
 		reflex:      cfg.Reflex,
 		projectRuns: make(map[string]int),
 		workerRuns:  make(map[string]int),
+		reflexRuns:  make(map[string]struct{}),
 	}
 }
 
@@ -302,6 +307,26 @@ func (e *Executor) timeoutFor(tt worker.TaskType) time.Duration {
 	default:
 		return 0
 	}
+}
+
+// reserveReflex claims the in-flight slot for one reflex attempt. The second
+// return is false when another goroutine of this executor already owns the
+// intent. The returned release must run on every path (callers defer it).
+func (e *Executor) reserveReflex(projectID, intentID string) (func(), bool) {
+	key := projectID + "\x00" + intentID
+	e.mu.Lock()
+	if _, held := e.reflexRuns[key]; held {
+		e.mu.Unlock()
+		return nil, false
+	}
+	e.reflexRuns[key] = struct{}{}
+	e.mu.Unlock()
+
+	return func() {
+		e.mu.Lock()
+		delete(e.reflexRuns, key)
+		e.mu.Unlock()
+	}, true
 }
 
 func (e *Executor) release(dec Decision, p graph.Project) {

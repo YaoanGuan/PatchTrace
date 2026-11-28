@@ -29,6 +29,11 @@ type CompletionFunc func(ctx context.Context, out Outcome) (done bool, err error
 // because a mismatch is a correctness failure, not a transient one.
 var ErrParityMismatch = errors.New("reflex: replay parity mismatch")
 
+// ErrAlreadyClaimed reports that another worker already owns the target intent.
+// A reflex outcome must never overwrite that claim or be counted as a hit; the
+// executor records the run as a conflict and stops without an LLM fallback.
+var ErrAlreadyClaimed = errors.New("reflex: intent already claimed")
+
 // storeMatcher resolves signatures through the SQLite catalog.
 type storeMatcher struct {
 	store *Store

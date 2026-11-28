@@ -44,9 +44,6 @@ type ReflexRunner struct {
 	// intent at call time. It exists because Apply needs both ids, which are
 	// only known after matching; Apply is used directly when this is nil.
 	ApplyBinder ReflexApplyBinder
-	// Store is the reflex catalog used for hit/fail accounting. When nil it is
-	// derived from a Store-backed Matcher.
-	Store *reflex.Store
 }
 
 // ReflexApplyBinder binds the reflex and intent ids an ApplyFunc needs.
@@ -55,9 +52,6 @@ type ReflexApplyBinder func(reflexID, intentID string) reflex.ApplyFunc
 func (r *ReflexRunner) statsStore() *reflex.Store {
 	if r == nil {
 		return nil
-	}
-	if r.Store != nil {
-		return r.Store
 	}
 	if provider, ok := r.Matcher.(interface{ Store() *reflex.Store }); ok {
 		return provider.Store()
@@ -84,6 +78,18 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		return false
 	}
 	projectID := decisionProjectID(dec, p)
+
+	// Reserve the intent before matching or running anything. Two explore
+	// decisions can race for the same open intent within one executor tick
+	// window; the loser must back off entirely rather than duplicate the sandbox
+	// work and the graph write. The server protocol is single-dispatcher, so an
+	// in-process reservation is the correct local scope.
+	release, reserved := e.reserveReflex(projectID, dec.IntentID)
+	if !reserved {
+		return true
+	}
+	defer release()
+
 	intent, ok := findOpenIntent(dec.stats.OpenIntentsList, dec.IntentID)
 	if !ok {
 		return false
@@ -131,15 +137,17 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		Workdir:   workdir,
 		Timeout:   e.cfg.ExploreTimeout,
 	})
-	if runErr != nil {
-		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: runErr.Error()})
-		return false
-	}
-
+	// Defer wins over a simultaneous error: the binding judge's error path
+	// interrupts the VM but still marks the run as deferred, which is not a
+	// reflex failure.
 	if out.Defer {
 		// A deferred binding is not a failure: record the run, reset nothing,
 		// and hand the state back to the normal explore runner.
 		e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "defer"})
+		return false
+	}
+	if runErr != nil {
+		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: runErr.Error()})
 		return false
 	}
 
@@ -158,6 +166,13 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 	}
 
 	if applyErr := apply(ctx, p, out); applyErr != nil {
+		if errors.Is(applyErr, reflex.ErrAlreadyClaimed) {
+			// Another worker owns the intent. This executor lost the race; it
+			// must not count a hit, quarantine the reflex, or fall back (the
+			// explore runner would only conflict on the same claim too).
+			e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "claim conflict"})
+			return true
+		}
 		parity := ""
 		if errors.Is(applyErr, reflex.ErrParityMismatch) {
 			parity = "mismatch"
@@ -335,14 +350,15 @@ func truncateReflexText(text string, limit int) string {
 
 // NewReflexApply returns a binder that produces the graph-writing ApplyFunc for
 // one matched reflex and intent. It claims the intent with a reflex-scoped
-// worker, writes the evidence-bearing observation fact from the intent's from
-// facts, and concludes the intent. A claim conflict means the write already
-// happened (or another worker owns it) and is a no-op.
-func NewReflexApply(client graphserver.Client, store *graph.Store) ReflexApplyBinder {
+// worker and concludes the intent with a single fact whose description carries
+// the human summary plus the parseable evidence block. A claim conflict means
+// another worker owns the intent (or already wrote the conclusion) and returns
+// reflex.ErrAlreadyClaimed rather than silently succeeding.
+func NewReflexApply(client graphserver.Client) ReflexApplyBinder {
 	return func(reflexID, intentID string) reflex.ApplyFunc {
 		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
-			if client == nil || store == nil {
-				return fmt.Errorf("%w: reflex apply requires a graph client and store", reflex.ErrInvalid)
+			if client == nil {
+				return fmt.Errorf("%w: reflex apply requires a graph client", reflex.ErrInvalid)
 			}
 			fact := strings.TrimSpace(out.Fact)
 			if fact == "" {
@@ -355,24 +371,16 @@ func NewReflexApply(client graphserver.Client, store *graph.Store) ReflexApplyBi
 			workerName := "reflex:" + reflexID
 			if _, err := client.ClaimIntent(ctx, p.ID, intentID, workerName, reflexIntentLease); err != nil {
 				if errors.Is(err, graph.ErrConflict) {
-					return nil
+					return fmt.Errorf("%w: intent %s is held by another worker", reflex.ErrAlreadyClaimed, intentID)
 				}
 				return fmt.Errorf("reflex apply: claim intent %s: %w", intentID, err)
 			}
-			intent, err := store.GetNode(ctx, p.ID, intentID)
-			if err != nil {
-				return fmt.Errorf("reflex apply: read intent %s: %w", intentID, err)
-			}
 
-			if _, err := store.AddFact(ctx, p.ID, graph.Node{
-				Type:    "observation",
-				Content: fact + out.Evidence.Encode(),
-				Creator: workerName,
-				From:    intent.From,
-			}); err != nil {
-				return fmt.Errorf("reflex apply: add observation fact: %w", err)
-			}
-			if _, _, err := client.ConcludeIntent(ctx, p.ID, intentID, workerName, fact, "observation"); err != nil {
+			// One write: the conclusion fact carries both the human summary and
+			// the evidence block. ConcludeIntent trims outer whitespace only, so
+			// the block stays parseable.
+			description := fact + "\n\n" + out.Evidence.Encode()
+			if _, _, err := client.ConcludeIntent(ctx, p.ID, intentID, workerName, description, "observation"); err != nil {
 				return fmt.Errorf("reflex apply: conclude intent %s: %w", intentID, err)
 			}
 			return nil

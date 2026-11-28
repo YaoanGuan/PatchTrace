@@ -207,6 +207,23 @@ func TestStoreCountersAndRuns(t *testing.T) {
 	}
 }
 
+// TestStoreRejectsEmptyLookups pins the sentinel contract on the read path:
+// Active and Get reject blank identifiers exactly like the mutating calls.
+func TestStoreRejectsEmptyLookups(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	if _, err := store.Active(ctx, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Active empty signature error = %v, want ErrInvalid", err)
+	}
+	if _, err := store.Active(ctx, "   "); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Active blank signature error = %v, want ErrInvalid", err)
+	}
+	if _, err := store.Get(ctx, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Get empty id error = %v, want ErrInvalid", err)
+	}
+}
+
 // TestMatcherReturnsHighestActive is the executor-facing matcher contract:
 // nil when no active reflex exists for the signature, the highest active
 // version when one does, and nil for a nil store.
