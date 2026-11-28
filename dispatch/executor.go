@@ -62,6 +62,9 @@ type Executor struct {
 	exploreOpts tasks.ExploreOptions
 	// bootstrapOpts carries the lane's rule-base closures into bootstrap.
 	bootstrapOpts tasks.BootstrapOptions
+	// reflex is the optional short-circuit runner. A nil value keeps run on the
+	// original LLM-only path.
+	reflex *ReflexRunner
 
 	mu          sync.Mutex
 	inFlight    int
@@ -98,6 +101,7 @@ func newExecutor(cfg Config, client graphserver.Client, registry *worker.Registr
 		registry:    registry,
 		rt:          rt,
 		deps:        deps,
+		reflex:      cfg.Reflex,
 		projectRuns: make(map[string]int),
 		workerRuns:  make(map[string]int),
 	}
@@ -198,6 +202,15 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 	// the executor is fully quiescent.
 	defer e.wg.Done()
 	defer e.release(dec, p)
+
+	// Reflex short-circuit: only explore decisions, only when configured. It
+	// runs before the worker lookup so a hit needs no worker and no LLM call.
+	// A miss or a recoverable failure falls through to the normal path.
+	if e.reflex != nil && dec.TaskType == worker.TaskExplore {
+		if e.tryReflex(ctx, dec, p) {
+			return
+		}
+	}
 
 	if e.registry == nil {
 		misc.Warn("dispatch", fmt.Sprintf("executor: no worker registry; dropping %s task for project %s", dec.TaskType, decisionProjectID(dec, p)), nil)

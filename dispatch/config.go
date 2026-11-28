@@ -62,6 +62,10 @@ type Config struct {
 	// Policy maps a decision Result onto allow/review/deny. The zero value uses
 	// the production defaults (allow >= 0.9, review >= 0.8).
 	Policy decision.Policy
+	// Reflex is the optional short-circuit runner. A nil value (the default)
+	// keeps every explore decision on the LLM path; when set, a matching active
+	// reflex may satisfy an explore decision without a worker or a model call.
+	Reflex *ReflexRunner
 }
 
 // rawConfig mirrors dispatch.yaml. Pointer fields distinguish "key absent"

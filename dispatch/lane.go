@@ -63,6 +63,11 @@ type LaneOptions struct {
 	// no executor, so the caller can mount the read-only graph API when no LLM
 	// is configured. The caller must not call Run; Wait and Close remain safe.
 	GraphOnly bool
+
+	// Reflex is the optional executor short-circuit runner. StartLane fills in
+	// SandboxID from the lane's container resolver and the graph-writing apply
+	// binder when they are unset. A nil value keeps the lane LLM-only.
+	Reflex *ReflexRunner
 }
 
 // defaultRuleBasePath mirrors patchintel.DefaultRuleBase. Keeping the lane on
@@ -170,8 +175,19 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 	if rt == nil {
 		rt = runtime.NewDockerSandboxRuntime(dockerManager.NewDockerManager().ExecCapture, NewTaskManagerResolver())
 	}
-	d := New(opts.Config, client, drivers)
-	executor := NewExecutor(opts.Config, client, d.registry, rt)
+	cfg := opts.Config
+	if opts.Reflex != nil {
+		runner := *opts.Reflex
+		if runner.SandboxID == nil {
+			runner.SandboxID = NewTaskManagerResolver()
+		}
+		if runner.ApplyBinder == nil && runner.Apply == nil {
+			runner.ApplyBinder = NewReflexApply(client, store)
+		}
+		cfg.Reflex = &runner
+	}
+	d := New(cfg, client, drivers)
+	executor := NewExecutor(cfg, client, d.registry, rt)
 	executor.SetExploreOptions(tasks.ExploreOptions{
 		OnVerdict: func(ctx context.Context, projectID, verdictFactID string) error {
 			return applyVerdictOutcome(ctx, store, ruleBase, projectID, verdictFactID)
