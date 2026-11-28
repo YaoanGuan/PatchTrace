@@ -35,7 +35,7 @@ go test ./dispatch/ -run TestReflex -v
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 已验收 |
 | T3 | C1 | 证据信封 | R3 | G2 | 已验收 |
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 已验收 |
-| T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 未开始 |
+| T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 已验收 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 未开始 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 未开始 |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 未开始 |
@@ -60,7 +60,7 @@ go test ./dispatch/ -run TestReflex -v
 | 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 已验收 |
 | 4 | T3 | `go test ./evidence/ -v` | 已验收 |
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 已验收 |
-| 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 未开始 |
+| 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 已验收 |
 | 7 | T7 | `go test ./reflex/builtin/ -v` | 未开始 |
 | 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 未开始 |
 
@@ -145,13 +145,13 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T6 executor 短路
 
-- [ ] `TestReflexHitSkipsLLM`、`TestReflexFailureFallsBack`、`TestReflexQuarantinesAfterThreeFailures`、`TestReflexNoDoubleWrite`、`TestReflexParityMismatchQuarantines`、`TestReflexRespectsStop`、`TestBindingJudgeDefersBeforeAnyExec`、`TestCompletionJudgeGatesApply`、`TestHintForcesReason`
-- [ ] 验红
-- [ ] `reflex/match.go`、`reflex/store.go`、`dispatch/executor.go`、`dispatch/lane.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestReflexHitSkipsLLM`、`TestReflexFailureFallsBack`、`TestReflexQuarantinesAfterThreeFailures`、`TestReflexNoDoubleWrite`、`TestReflexParityMismatchQuarantines`、`TestReflexRespectsStop`、`TestBindingJudgeDefersBeforeAnyExec`、`TestCompletionJudgeGatesApply`、`TestHintForcesReason`
+- [x] 验红
+- [x] `reflex/match.go`、`reflex/store.go`、`dispatch/executor.go`、`dispatch/lane.go`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./dispatch/ ./reflex/ -race -count=1` → PASS；提交 `4e8a911` + `8d3f7be` + `1777494`；review 1 Critical（Run 前未占 intent，并发重复执行且 CAS 失败记作 hit）+ 1 Important（evidence 写成孤立 observation Fact）+ 若干 Minor 已修，复审 Approved。
 
 ### T7 内置 reflex（3 条）
 
