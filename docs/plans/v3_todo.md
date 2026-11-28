@@ -5,14 +5,13 @@
 
 ## 0. 下一轮唯一动作
 
-**T5 Step 1：在 `reflex/runtime_test.go` 写 8 个失败测试（`go.mod` 先加 `github.com/dop251/goja`）。**
+**T6 Step 1：在 `dispatch/reflex_integration_test.go`、`reflex/*_test.go` 写 9 个失败测试。**
 
 ```bash
-GOPROXY=https://goproxy.cn go get github.com/dop251/goja
-go test ./reflex/ -run TestRuntime -v
+go test ./dispatch/ -run TestReflex -v
 ```
 
-预期：`FAIL`（`reflex` 包 / goja 符号未定义）。把原始输出贴到 §5 T5 证据块。`proxy.golang.org` 不通，只能用 `goproxy.cn`。
+预期：`FAIL`（`reflex.Matcher`/`ApplyFunc` 未定义、executor 无短路）。把原始输出贴到 §5 T6 证据块。
 
 > 执行纪律：本文件状态只认命令输出。没有「本轮跑过的命令 + 原始输出」，一律记 `未开始`。
 
@@ -35,7 +34,7 @@ go test ./reflex/ -run TestRuntime -v
 | T2 | C0 | claim 落库 + 签名 | R2 | G1 | 已验收 |
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 已验收 |
 | T3 | C1 | 证据信封 | R3 | G2 | 已验收 |
-| T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 未开始 |
+| T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 已验收 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 未开始 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 未开始 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 未开始 |
@@ -60,7 +59,7 @@ go test ./reflex/ -run TestRuntime -v
 | 2 | T2 | `go test ./decision/ -run 'TestSignature|TestClaimStore' -v` | 已验收 |
 | 3 | T4 | `go test ./dispatch/ -run 'TestPlan.*Decision|TestDecision' -v` | 已验收 |
 | 4 | T3 | `go test ./evidence/ -v` | 已验收 |
-| 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 未开始 |
+| 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 已验收 |
 | 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 未开始 |
 | 7 | T7 | `go test ./reflex/builtin/ -v` | 未开始 |
 | 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 未开始 |
@@ -136,13 +135,13 @@ go test ./reflex/ -run TestRuntime -v
 
 ### T5 goja 运行时
 
-- [ ] `TestRuntimeRejectsForbiddenIdentifiers`、`TestRuntimeTimesOut`、`TestRuntimeCapsOutput`、`TestRuntimeHasNoHostObjects`、`TestRuntimeExecReturnsEvidence`、`TestRuntimeDeferSkipsExecute`、`TestRuntimeSameProgramDifferentArgs`、`TestStaticCheckRejectsEscapes`
-- [ ] 验红
-- [ ] `go.mod` 加 `github.com/dop251/goja`；`runtime.go` / `staticcheck.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestRuntimeRejectsForbiddenIdentifiers`、`TestRuntimeTimesOut`、`TestRuntimeCapsOutput`、`TestRuntimeHasNoHostObjects`、`TestRuntimeExecReturnsEvidence`、`TestRuntimeDeferSkipsExecute`、`TestRuntimeSameProgramDifferentArgs`、`TestStaticCheckRejectsEscapes`
+- [x] 验红
+- [x] `go.mod` 加 `github.com/dop251/goja`；`runtime.go` / `staticcheck.go`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./reflex/ -race -count=1` → `ok AIxVuln/reflex 1.189s`；提交 `e96da24` + `6cc1f58` + `9843949`；review 1 Important（`Args`/`Occurrence` 以 goja 活对象暴露可写穿宿主）+ 2 重定级（Fact 无上限、哈希无回归测试）已修，复审 Approved。goja 用 `GOPROXY=https://goproxy.cn` 拉取（`proxy.golang.org` 不通），固定 `v0.0.0-20250309171923-bcd7cc6bf64c` 保持 `go 1.24.1`。
 
 ### T6 executor 短路
 
