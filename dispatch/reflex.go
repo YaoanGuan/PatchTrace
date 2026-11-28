@@ -19,8 +19,14 @@ const (
 	// reflexQuarantineThreshold is the number of consecutive failures after
 	// which a reflex is retired from matching (V3-R5).
 	reflexQuarantineThreshold = 3
-	// reflexIntentLease mirrors the explore runner's intent lease.
+	// reflexIntentLease mirrors tasks.exploreIntentLease (5 minutes), which is
+	// duplicated here rather than imported so dispatch/reflex.go stays free of
+	// an upward dependency on the task implementations. A reflex must hold the
+	// graph claim for as long as an explore worker would.
 	reflexIntentLease = 5 * time.Minute
+	// reflexReleaseTimeout bounds the detached release so a cancelled executor
+	// context cannot leave an intent claimed for the full lease.
+	reflexReleaseTimeout = 10 * time.Second
 	// reflexSummaryRunes bounds the human text copied into a judgement claim.
 	reflexSummaryRunes = 160
 )
@@ -46,8 +52,10 @@ type ReflexRunner struct {
 	ApplyBinder ReflexApplyBinder
 }
 
-// ReflexApplyBinder binds the reflex and intent ids an ApplyFunc needs.
-type ReflexApplyBinder func(reflexID, intentID string) reflex.ApplyFunc
+// ReflexApplyBinder binds the held reflex worker and intent ids an ApplyFunc
+// needs. The executor passes the worker name that owns the graph claim, so a
+// built-in Apply concludes under that claim instead of claiming again.
+type ReflexApplyBinder func(worker, reflexID, intentID string) reflex.ApplyFunc
 
 func (r *ReflexRunner) statsStore() *reflex.Store {
 	if r == nil {
@@ -59,12 +67,12 @@ func (r *ReflexRunner) statsStore() *reflex.Store {
 	return nil
 }
 
-func (r *ReflexRunner) boundApply(reflexID, intentID string) reflex.ApplyFunc {
+func (r *ReflexRunner) boundApply(worker, reflexID, intentID string) reflex.ApplyFunc {
 	if r == nil {
 		return nil
 	}
 	if r.ApplyBinder != nil {
-		return r.ApplyBinder(reflexID, intentID)
+		return r.ApplyBinder(worker, reflexID, intentID)
 	}
 	return r.Apply
 }
@@ -109,16 +117,31 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 	if matched == nil {
 		return false
 	}
-	apply := runner.boundApply(matched.ID, dec.IntentID)
+	workerName := reflexWorkerName(matched.ID)
+	apply := runner.boundApply(workerName, matched.ID, dec.IntentID)
 	if apply == nil {
 		misc.Warn("dispatch", "executor: reflex runner has no apply function; falling back to explore", nil)
+		return false
+	}
+
+	// Claim the intent in the graph before any sandbox work. The local
+	// reservation only guards this executor; the graph claim stops an explore
+	// decision on the next dispatcher tick from probing the same open intent
+	// while Runtime.Run is still in flight. A conflict means another worker
+	// (or a reflex in another process) owns it, so this attempt backs off.
+	if _, err := e.client.ClaimIntent(ctx, projectID, dec.IntentID, workerName, reflexIntentLease); err != nil {
+		if errors.Is(err, graph.ErrConflict) {
+			return true
+		}
+		misc.Warn("dispatch", fmt.Sprintf("executor: claim reflex intent %s: %v", dec.IntentID, err), nil)
 		return false
 	}
 
 	sandboxID, err := runner.SandboxID(ctx, projectID)
 	if err != nil {
 		// A missing sandbox is an environment problem, not a reflex failure:
-		// fall back without poisoning the reflex's failure counter.
+		// release the claim and fall back without poisoning the failure counter.
+		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		misc.Warn("dispatch", fmt.Sprintf("executor: resolve reflex sandbox for project %s: %v", projectID, err), nil)
 		return false
 	}
@@ -141,13 +164,15 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 	// interrupts the VM but still marks the run as deferred, which is not a
 	// reflex failure.
 	if out.Defer {
-		// A deferred binding is not a failure: record the run, reset nothing,
-		// and hand the state back to the normal explore runner.
+		// A deferred binding is not a failure: record the run, release the claim
+		// so the LLM runner can take it, and hand the state back.
 		e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "defer"})
+		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		return false
 	}
 	if runErr != nil {
 		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: runErr.Error()})
+		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		return false
 	}
 
@@ -162,10 +187,14 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			message += ": " + completeErr.Error()
 		}
 		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: message})
+		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		return false
 	}
 
 	if applyErr := apply(ctx, p, out); applyErr != nil {
+		// Nothing was written: release the claim before returning so a later
+		// tick can retry even though this tick does not fall back.
+		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		if errors.Is(applyErr, reflex.ErrAlreadyClaimed) {
 			// Another worker owns the intent. This executor lost the race; it
 			// must not count a hit, quarantine the reflex, or fall back (the
@@ -245,6 +274,23 @@ func (e *Executor) quarantineReflex(ctx context.Context, runner *ReflexRunner, r
 	}
 	if err := store.Quarantine(ctx, reflexID); err != nil {
 		misc.Warn("dispatch", fmt.Sprintf("executor: quarantine reflex %s: %v", reflexID, err), nil)
+	}
+}
+
+// reflexWorkerName is the graph worker identity for one reflex attempt.
+func reflexWorkerName(reflexID string) string {
+	return "reflex:" + reflexID
+}
+
+// releaseReflexIntent returns a claim to the open pool so the next tick's LLM
+// explore task can take it. A release failure is logged and never fatal: lease
+// expiry is the backstop. The detached, bounded context keeps a cancelled
+// dispatcher context from stranding the claim for the whole lease.
+func (e *Executor) releaseReflexIntent(ctx context.Context, projectID, intentID, worker string) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reflexReleaseTimeout)
+	defer cancel()
+	if _, err := e.client.ReleaseIntent(releaseCtx, projectID, intentID, worker); err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("executor: release reflex intent %s: %v", intentID, err), nil)
 	}
 }
 
@@ -349,16 +395,21 @@ func truncateReflexText(text string, limit int) string {
 }
 
 // NewReflexApply returns a binder that produces the graph-writing ApplyFunc for
-// one matched reflex and intent. It claims the intent with a reflex-scoped
-// worker and concludes the intent with a single fact whose description carries
-// the human summary plus the parseable evidence block. A claim conflict means
-// another worker owns the intent (or already wrote the conclusion) and returns
-// reflex.ErrAlreadyClaimed rather than silently succeeding.
+// one matched reflex and intent. The executor has already claimed the intent
+// (worker is the held claim), so this second half only concludes it with a
+// single fact whose description carries the human summary plus the parseable
+// evidence block. A conclude conflict means the claim was lost or the intent
+// was already resolved; it is reported as reflex.ErrAlreadyClaimed so the
+// executor records a conflict instead of a hit.
 func NewReflexApply(client graphserver.Client) ReflexApplyBinder {
-	return func(reflexID, intentID string) reflex.ApplyFunc {
+	return func(worker, reflexID, intentID string) reflex.ApplyFunc {
+		worker = strings.TrimSpace(worker)
 		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
 			if client == nil {
 				return fmt.Errorf("%w: reflex apply requires a graph client", reflex.ErrInvalid)
+			}
+			if worker == "" {
+				return fmt.Errorf("%w: reflex apply requires the held worker name", reflex.ErrInvalid)
 			}
 			fact := strings.TrimSpace(out.Fact)
 			if fact == "" {
@@ -368,19 +419,15 @@ func NewReflexApply(client graphserver.Client) ReflexApplyBinder {
 				return fmt.Errorf("%w: reflex outcome has no sandbox evidence", reflex.ErrInvalid)
 			}
 
-			workerName := "reflex:" + reflexID
-			if _, err := client.ClaimIntent(ctx, p.ID, intentID, workerName, reflexIntentLease); err != nil {
-				if errors.Is(err, graph.ErrConflict) {
-					return fmt.Errorf("%w: intent %s is held by another worker", reflex.ErrAlreadyClaimed, intentID)
-				}
-				return fmt.Errorf("reflex apply: claim intent %s: %w", intentID, err)
-			}
-
 			// One write: the conclusion fact carries both the human summary and
 			// the evidence block. ConcludeIntent trims outer whitespace only, so
-			// the block stays parseable.
+			// the block stays parseable. reflexID is carried only for diagnostics.
 			description := fact + "\n\n" + out.Evidence.Encode()
-			if _, _, err := client.ConcludeIntent(ctx, p.ID, intentID, workerName, description, "observation"); err != nil {
+			if _, _, err := client.ConcludeIntent(ctx, p.ID, intentID, worker, description, "observation"); err != nil {
+				if errors.Is(err, graph.ErrConflict) {
+					return fmt.Errorf("%w: intent %s (reflex %s) is no longer held by %s",
+						reflex.ErrAlreadyClaimed, intentID, reflexID, worker)
+				}
 				return fmt.Errorf("reflex apply: conclude intent %s: %w", intentID, err)
 			}
 			return nil

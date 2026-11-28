@@ -410,8 +410,8 @@ func TestReflexNoDoubleWrite(t *testing.T) {
 
 	var bound reflex.ApplyFunc
 	var outcome reflex.Outcome
-	h.runner.ApplyBinder = func(reflexID, intentID string) reflex.ApplyFunc {
-		bound = NewReflexApply(f.client)(reflexID, intentID)
+	h.runner.ApplyBinder = func(worker, reflexID, intentID string) reflex.ApplyFunc {
+		bound = NewReflexApply(f.client)(worker, reflexID, intentID)
 		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
 			h.applyCalls.Add(1)
 			outcome = out
@@ -461,8 +461,8 @@ func TestReflexConcurrentStartsRunOnce(t *testing.T) {
 	}
 
 	var applies atomic.Int32
-	h.runner.ApplyBinder = func(reflexID, intentID string) reflex.ApplyFunc {
-		bound := NewReflexApply(f.client)(reflexID, intentID)
+	h.runner.ApplyBinder = func(worker, reflexID, intentID string) reflex.ApplyFunc {
+		bound := NewReflexApply(f.client)(worker, reflexID, intentID)
 		return func(ctx context.Context, p graph.Project, out reflex.Outcome) error {
 			applies.Add(1)
 			return bound(ctx, p, out)
@@ -522,10 +522,10 @@ func TestReflexConcurrentStartsRunOnce(t *testing.T) {
 	}
 }
 
-// TestReflexClaimConflictRecordsFailure pins the losing-writer contract: an
-// apply whose intent was already claimed by another worker records a failed run
-// and must never count as a hit or quarantine the reflex.
-func TestReflexClaimConflictRecordsFailure(t *testing.T) {
+// TestReflexPreClaimedIntentBacksOff pins the pre-run graph claim: if another
+// worker already holds the intent, the reflex does no work, records nothing,
+// and reports the decision handled (the holder owns the intent).
+func TestReflexPreClaimedIntentBacksOff(t *testing.T) {
 	f := newReflexFixture(t)
 	h := f.newHarness(t, `function run(a) {
 		execute({name: 'bash', arguments: {command: 'probe'}});
@@ -541,7 +541,10 @@ func TestReflexClaimConflictRecordsFailure(t *testing.T) {
 	h.run(t, f.dec, f.project)
 
 	if got := h.fallbackCalls.Load(); got != 0 {
-		t.Fatalf("LLM fallback = %d, want 0 (the intent is held by the winner)", got)
+		t.Fatalf("LLM fallback = %d, want 0 (the intent is held by another worker)", got)
+	}
+	if got := h.execCalls.Load(); got != 0 {
+		t.Fatalf("sandbox exec calls = %d, want 0 (claim happens before Runtime.Run)", got)
 	}
 	if got := h.driver.executes.Load(); got != 0 {
 		t.Fatalf("worker Execute ran %d times, want 0", got)
@@ -557,11 +560,180 @@ func TestReflexClaimConflictRecordsFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRuns: %v", err)
 	}
+	if len(runs) != 0 {
+		t.Fatalf("reflex_runs = %+v, want none (a claim conflict is not a run)", runs)
+	}
+	if after := f.factCount(t); after != before {
+		t.Fatalf("fact count = %d, want %d (a losing writer writes nothing)", after, before)
+	}
+	intent, err := f.gstore.GetNode(f.ctx, f.project.ID, f.intentID)
+	if err != nil {
+		t.Fatalf("GetNode(intent): %v", err)
+	}
+	if intent.State != "claimed" || intent.Worker != "other-worker" {
+		t.Fatalf("intent = state %q worker %q, want the other worker's claim intact", intent.State, intent.Worker)
+	}
+}
+
+// TestReflexConcludeConflictRecordsFailure pins the lost-claim contract: when
+// the conclude returns a conflict, the run is recorded as success=0, the reflex
+// is neither credited nor failed, the claim is released, and there is no LLM
+// fallback in the same tick.
+func TestReflexConcludeConflictRecordsFailure(t *testing.T) {
+	f := newReflexFixture(t)
+	h := f.newHarness(t, `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('reflex found the marker');
+	}`)
+	h.runner.ApplyBinder = func(string, string, string) reflex.ApplyFunc {
+		return func(context.Context, graph.Project, reflex.Outcome) error {
+			h.applyCalls.Add(1)
+			return fmt.Errorf("simulated lost claim: %w", reflex.ErrAlreadyClaimed)
+		}
+	}
+
+	before := f.factCount(t)
+	h.run(t, f.dec, f.project)
+
+	if got := h.fallbackCalls.Load(); got != 0 {
+		t.Fatalf("LLM fallback = %d, want 0", got)
+	}
+	if got := h.applyCalls.Load(); got != 1 {
+		t.Fatalf("Apply calls = %d, want 1", got)
+	}
+	if got := h.execCalls.Load(); got != 1 {
+		t.Fatalf("sandbox exec calls = %d, want 1", got)
+	}
+	stored, err := f.store.Get(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get reflex: %v", err)
+	}
+	if stored.Hits != 0 || stored.Fails != 0 || stored.Status != "active" {
+		t.Fatalf("reflex = hits %d fails %d status %q, want 0/0/active", stored.Hits, stored.Fails, stored.Status)
+	}
+	runs, err := f.store.ListRuns(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
 	if len(runs) != 1 || runs[0].Success || runs[0].Error != "claim conflict" {
 		t.Fatalf("reflex_runs = %+v, want one failed claim-conflict run", runs)
 	}
 	if after := f.factCount(t); after != before {
-		t.Fatalf("fact count = %d, want %d (a losing writer writes nothing)", after, before)
+		t.Fatalf("fact count = %d, want %d", after, before)
+	}
+	intent, err := f.gstore.GetNode(f.ctx, f.project.ID, f.intentID)
+	if err != nil {
+		t.Fatalf("GetNode(intent): %v", err)
+	}
+	if intent.State != "open" || intent.Worker != "" {
+		t.Fatalf("intent = state %q worker %q, want released/open", intent.State, intent.Worker)
+	}
+}
+
+// TestReflexClaimsIntentBeforeRun pins the cross-tick guard: while Runtime.Run
+// is blocked, the graph intent is claimed by reflex:<id>, so a separate
+// LLM-only executor on the same intent cannot start the explore task. Unblocking
+// yields exactly one fact and one hit.
+func TestReflexClaimsIntentBeforeRun(t *testing.T) {
+	f := newReflexFixture(t)
+	h := f.newHarness(t, `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('reflex found the marker');
+	}`)
+	h.runner.ApplyBinder = NewReflexApply(f.client)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	h.runner.Runtime.Exec = func(context.Context, string, string, string, time.Duration) (string, string, int, error) {
+		h.execCalls.Add(1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return "reflex observed output\n", "", 0, nil
+	}
+
+	before := f.factCount(t)
+	if !h.executor.Start(context.Background(), f.dec, f.project) {
+		t.Fatal("reflex Start rejected the decision")
+	}
+	<-entered
+
+	intent, err := f.gstore.GetNode(f.ctx, f.project.ID, f.intentID)
+	if err != nil {
+		t.Fatalf("GetNode(intent): %v", err)
+	}
+	if intent.State != "claimed" || intent.Worker != "reflex:r1" {
+		t.Fatalf("intent while the reflex runs = state %q worker %q, want claimed by reflex:r1",
+			intent.State, intent.Worker)
+	}
+
+	// A second, LLM-only executor on the same intent must lose the claim and
+	// return without ever reaching the worker driver.
+	llmExec := newExecutor(executorConfig(4, 4, 4), f.client,
+		executorTestRegistry(t, h.driver), nil, executorDeps{})
+	if !llmExec.Start(context.Background(), f.dec, f.project) {
+		t.Fatal("LLM Start rejected the decision")
+	}
+	llmExec.Wait()
+	if got := h.driver.executes.Load(); got != 0 {
+		t.Fatalf("worker Execute ran %d times while the reflex held the claim, want 0", got)
+	}
+
+	close(release)
+	h.executor.Wait()
+
+	if got := h.execCalls.Load(); got != 1 {
+		t.Fatalf("sandbox exec calls = %d, want 1", got)
+	}
+	if after := f.factCount(t); after != before+1 {
+		t.Fatalf("fact count = %d, want %d (exactly one conclusion)", after, before+1)
+	}
+	stored, err := f.store.Get(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get reflex: %v", err)
+	}
+	if stored.Hits != 1 {
+		t.Fatalf("hit_count = %d, want 1", stored.Hits)
+	}
+}
+
+// TestReflexDeferReleasesIntent pins the non-writing path: a deferred binding
+// releases the graph claim so the LLM runner can take the intent in the same
+// tick, and no fact is written.
+func TestReflexDeferReleasesIntent(t *testing.T) {
+	f := newReflexFixture(t)
+	h := f.newHarness(t, `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('should not run');
+	}`)
+	h.decider.binding = "defer"
+	h.runner.ApplyBinder = NewReflexApply(f.client)
+
+	before := f.factCount(t)
+	h.run(t, f.dec, f.project)
+
+	if got := h.execCalls.Load(); got != 0 {
+		t.Fatalf("sandbox exec calls = %d, want 0", got)
+	}
+	if got := h.fallbackCalls.Load(); got != 1 {
+		t.Fatalf("LLM fallback = %d, want 1", got)
+	}
+	intent, err := f.gstore.GetNode(f.ctx, f.project.ID, f.intentID)
+	if err != nil {
+		t.Fatalf("GetNode(intent): %v", err)
+	}
+	if intent.State != "open" || intent.Worker != "" {
+		t.Fatalf("intent after defer = state %q worker %q, want released/open", intent.State, intent.Worker)
+	}
+	if after := f.factCount(t); after != before {
+		t.Fatalf("fact count = %d, want %d (a defer writes nothing)", after, before)
+	}
+	runs, err := f.store.ListRuns(f.ctx, "r1")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Success || runs[0].Error != "defer" {
+		t.Fatalf("reflex_runs = %+v, want one defer run", runs)
 	}
 }
 
