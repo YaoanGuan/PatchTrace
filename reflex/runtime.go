@@ -78,6 +78,10 @@ type Runtime struct {
 	Bind           BindingJudge
 	MaxOutput      int
 	DefaultTimeout time.Duration
+	// Guard is the fail-closed command check run before evidence.Capture. A
+	// non-nil error aborts the execute() call as a JS TypeError, so no sandbox
+	// command runs. A nil value keeps the runtime unchanged.
+	Guard func(ctx context.Context, projectID, command string) error
 }
 
 // defaultMaxOutput is the per-stream and per-buffer output budget (256 KiB).
@@ -459,6 +463,14 @@ func executeTool(ctx context.Context, vm *goja.Runtime, r *Runtime, st *runState
 			st.markIntentional(nil)
 			vm.Interrupt(interruptSentinel{})
 			return goja.Undefined()
+		}
+	}
+
+	// Fail-closed guard: a rejected command must never reach the sandbox. The
+	// VM panic surfaces as a tool error to the script with zero side effects.
+	if r.Guard != nil {
+		if err := r.Guard(ctx, in.ProjectID, command); err != nil {
+			panic(vm.NewTypeError("reflex: guard rejected command: %s", err.Error()))
 		}
 	}
 

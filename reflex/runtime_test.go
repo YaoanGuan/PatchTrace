@@ -625,3 +625,40 @@ func TestRuntimeReadFileBoundsAllocation(t *testing.T) {
 		t.Fatalf("readFile allocated %d bytes for a %d-byte file; want O(maxOutput)", allocated, fileSize)
 	}
 }
+
+// TestRuntimeGuardBlocksExec verifies that the pre-exec guard rejects a command
+// before evidence capture, so the sandbox Exec is never called and the script
+// observes a tool error.
+func TestRuntimeGuardBlocksExec(t *testing.T) {
+	execs := 0
+	sentinel := errors.New("command requires approval")
+	var gotProject, gotCommand string
+	rt := &Runtime{
+		DefaultTimeout: time.Second,
+		Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+			execs++
+			return "", "", 0, nil
+		},
+		Guard: func(ctx context.Context, projectID, command string) error {
+			gotProject, gotCommand = projectID, command
+			return sentinel
+		},
+	}
+	in := testInput(t)
+	_, err := rt.Run(context.Background(), `function run() {
+		execute({name: 'bash', arguments: {command: 'make install'}});
+		finish('should-not-run');
+	}`, in)
+	if err == nil {
+		t.Fatal("Run returned no error for a guard-blocked command")
+	}
+	if !strings.Contains(err.Error(), sentinel.Error()) {
+		t.Fatalf("Run error = %v, want it to carry the guard error", err)
+	}
+	if execs != 0 {
+		t.Fatalf("guarded command reached Exec %d times, want 0", execs)
+	}
+	if gotProject != in.ProjectID || gotCommand != "make install" {
+		t.Fatalf("guard saw (%q, %q), want (%q, %q)", gotProject, gotCommand, in.ProjectID, "make install")
+	}
+}

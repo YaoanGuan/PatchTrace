@@ -15,6 +15,7 @@ import (
 	"AIxVuln/graphserver"
 	"AIxVuln/misc"
 	"AIxVuln/patchintel"
+	"AIxVuln/safety"
 )
 
 // LaneOptions configures the production graph lane.
@@ -176,6 +177,13 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 		rt = runtime.NewDockerSandboxRuntime(dockerManager.NewDockerManager().ExecCapture, NewTaskManagerResolver())
 	}
 	cfg := opts.Config
+	// A configured guardrail wraps the explore runtime. Nil keeps the runtime
+	// exactly as supplied, so the default lane behaviour is unchanged.
+	var checker *safety.Checker
+	if cfg.Guardrail != nil {
+		checker = &safety.Checker{Guardrail: cfg.Guardrail, Auditor: cfg.Auditor}
+		rt = &guardedRuntime{inner: rt, checker: checker, approve: cfg.Approver}
+	}
 	if opts.Reflex != nil {
 		runner := *opts.Reflex
 		if runner.SandboxID == nil {
@@ -184,6 +192,17 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 		if runner.ApplyBinder == nil && runner.Apply == nil {
 			runner.ApplyBinder = NewReflexApply(client)
 		}
+		cfg.Reflex = &runner
+	}
+	// Copy the runner and its runtime before adding the pre-exec guard so
+	// concurrent users of a caller-supplied runner never see the mutation.
+	// This also covers Config.Reflex supplied directly instead of via
+	// LaneOptions.Reflex.
+	if checker != nil && cfg.Reflex != nil && cfg.Reflex.Runtime != nil {
+		runner := *cfg.Reflex
+		guarded := *runner.Runtime
+		guarded.Guard = checker.Guard
+		runner.Runtime = &guarded
 		cfg.Reflex = &runner
 	}
 	d := New(cfg, client, drivers)

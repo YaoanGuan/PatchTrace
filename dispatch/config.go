@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"AIxVuln/decision"
+	"AIxVuln/safety"
 
 	yaml "github.com/goccy/go-yaml"
 )
@@ -67,6 +68,19 @@ type Config struct {
 	// keeps every explore decision on the LLM path; when set, a matching active
 	// reflex may satisfy an explore decision without a worker or a model call.
 	Reflex *ReflexRunner
+
+	// Guardrail is the optional fail-closed command classifier. A nil value
+	// (the default) leaves the explore and reflex execution paths unchanged.
+	// When set, the lane wraps the sandbox runtime with the guardrail and gives
+	// the reflex runtime a pre-exec guard.
+	Guardrail safety.Guardrail
+	// Auditor records guardrail decisions. It is only consulted when Guardrail
+	// is set; a nil Auditor disables recording without affecting control flow
+	// beyond the Checker's own fail-closed rules.
+	Auditor safety.Auditor
+	// Approver answers ClassApproval commands on the explore path. A nil value
+	// means every command needing approval is rejected.
+	Approver Approver
 
 	// Logf receives the scheduler's structured single-line decision and reflex
 	// logs. A nil value (the default) falls back to the standard library
