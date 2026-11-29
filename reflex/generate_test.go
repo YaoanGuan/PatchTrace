@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"AIxVuln/decision"
 )
@@ -86,21 +87,85 @@ func generateClaims(n int) []decision.Record {
 }
 
 func TestGenerateRequiresThreshold(t *testing.T) {
-	completer := &fakeCompleter{responses: []string{mustReflexJSON("candidate", validGenerateSource, nil)}}
+	validResponses := []string{mustReflexJSON("candidate", validGenerateSource, nil)}
 
-	for _, threshold := range []int{0, -1} {
-		g := &Generator{Threshold: threshold, Complete: completer.complete}
-		cand, err := g.MaybeGenerate(context.Background(), "sig.test", generateClaims(5))
-		if !errors.Is(err, ErrInvalid) {
-			t.Fatalf("Threshold=%d: error = %v, want ErrInvalid", threshold, err)
+	t.Run("invalid_threshold", func(t *testing.T) {
+		completer := &fakeCompleter{responses: validResponses}
+		for _, threshold := range []int{0, -1} {
+			g := &Generator{Threshold: threshold, Complete: completer.complete}
+			cand, err := g.MaybeGenerate(context.Background(), "sig.test", generateClaims(5))
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Threshold=%d: error = %v, want ErrInvalid", threshold, err)
+			}
+			if cand != nil {
+				t.Fatalf("Threshold=%d: candidate = %+v, want nil", threshold, cand)
+			}
+		}
+		if got := completer.calls.Load(); got != 0 {
+			t.Fatalf("completion calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("blank_signature", func(t *testing.T) {
+		completer := &fakeCompleter{responses: validResponses}
+		for _, sig := range []string{"", "   ", "\t\n"} {
+			g := &Generator{Threshold: 1, Complete: completer.complete}
+			cand, err := g.MaybeGenerate(context.Background(), sig, generateClaims(5))
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("signature=%q: error = %v, want ErrInvalid", sig, err)
+			}
+			if cand != nil {
+				t.Fatalf("signature=%q: candidate = %+v, want nil", sig, cand)
+			}
+		}
+		if got := completer.calls.Load(); got != 0 {
+			t.Fatalf("completion calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("below_threshold", func(t *testing.T) {
+		completer := &fakeCompleter{responses: validResponses}
+		claims := generateClaims(3)
+		claims = append(claims,
+			decision.Record{Claim: decision.Claim{ID: "claim-failed", Content: "x"}, Meta: decision.Meta{Outcome: "failed"}},
+			decision.Record{Claim: decision.Claim{ID: "claim-error", Content: "x"}, Meta: decision.Meta{Outcome: "ERROR"}},
+		)
+		g := &Generator{Threshold: 5, Complete: completer.complete}
+		cand, err := g.MaybeGenerate(context.Background(), "sig.below", claims)
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
 		}
 		if cand != nil {
-			t.Fatalf("Threshold=%d: candidate = %+v, want nil", threshold, cand)
+			t.Fatalf("candidate = %+v, want nil", cand)
 		}
-	}
-	if got := completer.calls.Load(); got != 0 {
-		t.Fatalf("completion calls = %d, want 0", got)
-	}
+		if got := completer.calls.Load(); got != 0 {
+			t.Fatalf("completion calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("case_insensitive_outcome_exclusion", func(t *testing.T) {
+		// Four eligible records plus three failure variants that must not count.
+		// If exclusion were case-sensitive or missing, eligible would be 7 >= 5
+		// and generation would fire.
+		completer := &fakeCompleter{responses: validResponses}
+		claims := generateClaims(4)
+		claims = append(claims,
+			decision.Record{Claim: decision.Claim{ID: "claim-f1", Content: "x"}, Meta: decision.Meta{Outcome: "Failed"}},
+			decision.Record{Claim: decision.Claim{ID: "claim-f2", Content: "x"}, Meta: decision.Meta{Outcome: "eRrOr"}},
+			decision.Record{Claim: decision.Claim{ID: "claim-f3", Content: "x"}, Meta: decision.Meta{Outcome: "  error  "}},
+		)
+		g := &Generator{Threshold: 5, Complete: completer.complete}
+		cand, err := g.MaybeGenerate(context.Background(), "sig.case", claims)
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+		if cand != nil {
+			t.Fatalf("candidate = %+v, want nil", cand)
+		}
+		if got := completer.calls.Load(); got != 0 {
+			t.Fatalf("completion calls = %d, want 0", got)
+		}
+	})
 }
 
 func TestGenerateRunsFiveClaims(t *testing.T) {
@@ -199,9 +264,31 @@ func TestGenerateRejectsForbiddenSource(t *testing.T) {
 	}
 }
 
+// completeForSlot returns a completion that answers with the response attached
+// to the completion slot carried on the context. Slot 0 can be delayed so a
+// test can show the generator picks by slot, not by the order responses arrive.
+// The slot comes from the unexported context value MaybeGenerate sets; a
+// missing slot is a test wiring error.
+func completeForSlot(responses []string, delaySlot0 time.Duration) func(context.Context, string) (string, error) {
+	return func(ctx context.Context, _ string) (string, error) {
+		slot, ok := completionSlot(ctx)
+		if !ok {
+			return "", errors.New("completion called without a generation slot")
+		}
+		if slot < 0 || slot >= len(responses) {
+			return "", fmt.Errorf("no response for slot %d", slot)
+		}
+		if slot == 0 && delaySlot0 > 0 {
+			time.Sleep(delaySlot0)
+		}
+		return responses[slot], nil
+	}
+}
+
 func TestGenerateDeduplicatesCandidates(t *testing.T) {
-	// Every response normalises to the same source, with different surrounding
-	// whitespace. The first winner (lowest call index) supplies name/schema.
+	// Every response normalises to the same source but carries a distinct name
+	// and args_schema, so the winner is observable. Selection must follow the
+	// completion slot (slot 0 wins) rather than arrival order.
 	sources := []string{
 		validGenerateSource,
 		"  \n" + validGenerateSource + "  \n",
@@ -209,9 +296,13 @@ func TestGenerateDeduplicatesCandidates(t *testing.T) {
 		" " + validGenerateSource,
 		validGenerateSource + " ",
 	}
-	variants := make([]string, len(sources))
-	for i, src := range sources {
-		variants[i] = mustReflexJSON("candidate_a", src, map[string]any{"type": "object"})
+	responses := make([]string, len(sources))
+	for slot, src := range sources {
+		responses[slot] = mustReflexJSON(
+			fmt.Sprintf("candidate_%d", slot),
+			src,
+			map[string]any{"type": "object", "slot": slot},
+		)
 	}
 
 	claims := generateClaims(4)
@@ -221,38 +312,39 @@ func TestGenerateDeduplicatesCandidates(t *testing.T) {
 		Meta:  decision.Meta{Outcome: "FAILED"},
 	})
 
-	run := func(responses []string) *Candidate {
+	run := func(label string, delaySlot0 time.Duration) *Candidate {
 		t.Helper()
-		completer := &fakeCompleter{responses: responses}
-		g := &Generator{Threshold: 5, Complete: completer.complete}
+		g := &Generator{Threshold: 5, Complete: completeForSlot(responses, delaySlot0)}
 		cand, err := g.MaybeGenerate(context.Background(), "sig.dedupe", claims)
 		if err != nil {
-			t.Fatalf("MaybeGenerate: %v", err)
+			t.Fatalf("%s: MaybeGenerate: %v", label, err)
 		}
 		if cand == nil {
-			t.Fatal("candidate = nil, want a candidate")
+			t.Fatalf("%s: candidate = nil, want a candidate", label)
 		}
 		return cand
 	}
 
-	forward := run(variants)
-	reversed := make([]string, len(variants))
-	for i := range variants {
-		reversed[i] = variants[len(variants)-1-i]
-	}
-	backward := run(reversed)
+	// Slot 0 arrives first in one run and last in the other. Both must select
+	// slot 0: the delayed run would pick a different name under a
+	// completion-order implementation.
+	firstSlotWinner := run("slot0-first", 0)
+	lastSlotWinner := run("slot0-last", 25*time.Millisecond)
 
 	wantClaims := []string{"claim-1", "claim-2", "claim-3", "claim-4"}
-	for label, cand := range map[string]*Candidate{"forward": forward, "backward": backward} {
+	for label, cand := range map[string]*Candidate{
+		"slot0-first": firstSlotWinner,
+		"slot0-last":  lastSlotWinner,
+	} {
+		if cand.Name != "candidate_0" {
+			t.Fatalf("%s: Name = %q, want candidate_0 (lowest completion slot)", label, cand.Name)
+		}
+		if want := `{"slot":0,"type":"object"}`; cand.ArgsSchema != want {
+			t.Fatalf("%s: ArgsSchema = %q, want %q from slot 0", label, cand.ArgsSchema, want)
+		}
 		if got := strings.Join(cand.Claims, ","); got != strings.Join(wantClaims, ",") {
 			t.Fatalf("%s: Claims = %v, want %v", label, cand.Claims, wantClaims)
 		}
-		if cand.Name != "candidate_a" {
-			t.Fatalf("%s: Name = %q, want candidate_a", label, cand.Name)
-		}
-	}
-	if strings.Join(forward.Claims, ",") != strings.Join(backward.Claims, ",") {
-		t.Fatalf("Claims differ under response order: %v vs %v", forward.Claims, backward.Claims)
 	}
 }
 

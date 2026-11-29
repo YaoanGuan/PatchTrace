@@ -31,6 +31,19 @@ const (
 
 // Candidate is one generated reflex program that passed the static contract
 // screen. It is not yet replayed or persisted; T9/T16 own that.
+// generateSlotKey carries the zero-based completion slot to Complete. It is an
+// unexported key, so only code in this package (notably tests) can observe it;
+// external callers of Generator.Complete see an unchanged context. The seam
+// exists so a fake completion can return slot-keyed responses and prove the
+// generator chooses by slot rather than by completion arrival order.
+type generateSlotKey struct{}
+
+// completionSlot reports the slot MaybeGenerate attached to ctx, if any.
+func completionSlot(ctx context.Context) (int, bool) {
+	slot, ok := ctx.Value(generateSlotKey{}).(int)
+	return slot, ok
+}
+
 type Candidate struct {
 	Name       string
 	Source     string
@@ -113,6 +126,7 @@ func (g *Generator) MaybeGenerate(ctx context.Context, sig string, claims []deci
 			defer wg.Done()
 			callCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
+			callCtx = context.WithValue(callCtx, generateSlotKey{}, i)
 			resp, err := g.Complete(callCtx, prompt)
 			mu.Lock()
 			results = append(results, completion{index: i, response: resp, err: err})
