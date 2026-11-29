@@ -41,7 +41,7 @@ go test ./dispatch/ -run TestReflex -v
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线已落地：ComposeV3 注入 guardrail + logAuditor） |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（包级能力；poc_safety_filter/engagement_mode 保留待 T15/T0） |
-| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（生产接线已落地：ComposeV3 构造 KeywordRouter 并挂到 runner；持久化路由仍保留） |
+| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（包级能力 + ComposeV3 构造 KeywordRouter 挂到 `ReflexRunner.Router`；runner 尚未消费该字段，`fingerprint_lookup` 经具名内置选择器可达；路由依据持久化保留待 T15/T0） |
 | T13 | C2 | 旁路优化器 | R12 | G5 | 已验收 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 阻塞（LLM/JEV 凭据与靶场未配置） |
@@ -217,7 +217,7 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./fingerprint/ ./reflex/builtin/ -race -count=1` → PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
 
-说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `fingerprint_router=true` 时构造 `fingerprint.NewDefaultRouter()` 并经 `ComposeV3` 挂到 `ReflexRunner.Router`；`fingerprint_lookup` 命中写日志。V3-R11「路由依据入库」的 `RouteRecorder` 接缝已交付，持久化路由存储仍保留（待 T15/T0）。
+说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `fingerprint_router=true` 时构造 `fingerprint.NewDefaultRouter()` 并经 `ComposeV3` 挂到 `ReflexRunner.Router`；但 runner 目前只保存该字段、尚未读取它计算路由依据。`fingerprint_lookup` 第 4 条内置经 C2 的具名选择器（显式 `[builtin:fingerprint_lookup]` 指令，或单 URL + 指纹关键词）可达，命中写日志。V3-R11「路由依据入库」的 `RouteRecorder` 接缝已交付，持久化路由存储仍保留（待 T15/T0）。
 
 ### T13 旁路优化器
 
