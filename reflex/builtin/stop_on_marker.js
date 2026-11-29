@@ -29,6 +29,31 @@ function shQuote(s) {
   return quoted + "'";
 }
 
+// hostOf extracts the authority without path, query or fragment and without any
+// userinfo, so credentials embedded in a URL cannot leak into the fact. It
+// mirrors http_probe.
+function hostOf(url) {
+  var rest = url;
+  var scheme = rest.indexOf("://");
+  if (scheme >= 0) {
+    rest = rest.substring(scheme + 3);
+  }
+  var cut = rest.length;
+  var marks = ["/", "?", "#"];
+  for (var i = 0; i < marks.length; i++) {
+    var at = rest.indexOf(marks[i]);
+    if (at >= 0 && at < cut) {
+      cut = at;
+    }
+  }
+  var authority = rest.substring(0, cut);
+  var userAt = authority.lastIndexOf("@");
+  if (userAt >= 0) {
+    authority = authority.substring(userAt + 1);
+  }
+  return authority;
+}
+
 // parseHTTPStatus reads the first HTTP/ status line from a curl -D - response,
 // using the same split rules as http_probe. It returns 0 when no status line is
 // present (for example when the connection failed before any response).
@@ -89,26 +114,30 @@ function run(a, read, step, occurrence) {
   var found = stdout.indexOf(marker) >= 0;
 
   if (urlMode) {
+    var host = hostOf(a.url);
     var status = parseHTTPStatus(stdout);
     if (status === 404 || !found) {
-      // State the real trigger. A 404 is named as 404; "not found" is only
-      // claimed when the marker is genuinely absent from stdout.
+      // State the real trigger. A 404 is named as 404. When no status line was
+      // received at all the probe never reached the target, so the fact says
+      // "probe failed" instead of blaming the marker.
       var triggers = [];
       if (status === 404) {
         triggers.push("status=404");
       }
-      if (!found) {
+      if (status === 0 && !found) {
+        triggers.push("probe failed");
+      } else if (!found) {
         triggers.push('marker "' + marker + '" not found');
       }
       var state = found ? "present" : "absent";
       finish({
-        fact: 'marker "' + marker + '" ' + state + " in output of " + command +
+        fact: 'marker "' + marker + '" ' + state + " for host " + host +
           "; chain refuted (" + triggers.join(", ") + ", exit=" + exitCode + ")",
         stop: true
       });
       return;
     }
-    finish('marker "' + marker + '" found in output of ' + command +
+    finish('marker "' + marker + '" found for host ' + host +
       " (status=" + status + ", exit=" + exitCode + ")");
     return;
   }

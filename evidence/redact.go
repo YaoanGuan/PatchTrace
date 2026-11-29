@@ -15,7 +15,14 @@ var redactionOrder = []string{
 	"X-API-Key",
 	"password",
 	"api_key",
+	"url_userinfo",
 }
+
+// urlUserinfoPattern matches the credential part of a URL authority, e.g.
+// https://user:pass@host/x. The scheme is captured and preserved; everything
+// between it and the @ is replaced so a URL cannot smuggle credentials into
+// evidence, logs or the JEV request.
+var urlUserinfoPattern = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 
 // secretPattern is one independently applied redaction pattern. Names are
 // collected per pattern so several secrets on the same line are all reported.
@@ -66,6 +73,9 @@ func Redact(s string) (string, []string) {
 			seen[p.name] = true
 		}
 	}
+	if urlUserinfoPattern.MatchString(s) {
+		seen["url_userinfo"] = true
+	}
 	if len(seen) == 0 {
 		return s, nil
 	}
@@ -74,6 +84,7 @@ func Redact(s string) (string, []string) {
 	for _, p := range secretPatterns {
 		out = redactWith(out, p.re)
 	}
+	out = urlUserinfoPattern.ReplaceAllString(out, "${1}[REDACTED]@")
 
 	names := make([]string, 0, len(seen))
 	for _, name := range redactionOrder {
