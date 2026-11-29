@@ -26,6 +26,7 @@
   2. 调用 `stop(...)` 终止当前链；
   3. 返回 `{defer:true}`，交回 Reason 阶段。
   不得同时出现多种结束方式，也不得在结束调用之后继续执行有副作用的操作。
+- 当判断点需要向决策层回报结论时，`finish` 必须使用结构化形式并携带 `verdict`，其形状必须与该 claim 的判断点一致：`finish({fact: "...", verdict: {choice: "..."}})`、`finish({fact: "...", verdict: {bool: true}})` 或 `finish({fact: "...", verdict: {score: 0.9}})`。`verdict` 对象至少包含 `bool`、`choice`、`score` 之一，缺失任意一项都会导致运行时错误；需要同时终止当前链时可加 `stop: true`。
 - 若当前情形不适用，返回 `{defer:true}`。
 - 除 `execute`、`readFile`、`log`、`stop`、`finish` 外，不得假设存在任何其它宿主原语。
 - 程序内部保留运行时判断（条件、循环、读回校验），但不得自带网络、文件系统或宿主机访问。

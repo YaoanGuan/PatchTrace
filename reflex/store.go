@@ -2,7 +2,9 @@ package reflex
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -27,10 +29,14 @@ type Reflex struct {
 	Source     string
 	Version    int
 	Status     string
-	Confidence float64
-	Hits       int
-	Confirms   int
-	Fails      int
+	// StatusReason explains the latest status transition (for example
+	// "superseded by <id>" after promotion or "parity" after quarantine). It is
+	// empty for the initial active row.
+	StatusReason string
+	Confidence   float64
+	Hits         int
+	Confirms     int
+	Fails        int
 }
 
 // Run is one recorded reflex invocation. Success is stored as 0/1; Parity
@@ -60,7 +66,7 @@ CREATE TABLE IF NOT EXISTS reflexes (
   args_schema_json TEXT, source TEXT,
   version INTEGER, status TEXT, confidence REAL,
   hit_count INTEGER, confirm_count INTEGER, fail_count INTEGER,
-  created_at TEXT, updated_at TEXT
+  status_reason TEXT, created_at TEXT, updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS reflex_runs (
   id TEXT PRIMARY KEY, reflex_id TEXT, project_id TEXT, intent_id TEXT,
@@ -120,6 +126,14 @@ func migrateStore(db *sql.DB, path string) error {
 	if _, err := db.Exec(reflexSchema); err != nil {
 		return fmt.Errorf("reflex: apply schema: %w", err)
 	}
+	// Databases created before T9 lack status_reason. Add it in place so an
+	// existing reflex catalog opens cleanly; only the duplicate-column error is
+	// tolerated (a fresh database already has the column from the schema above).
+	if _, err := db.Exec(`ALTER TABLE reflexes ADD COLUMN status_reason TEXT`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("reflex: add status_reason column: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -146,7 +160,13 @@ func (s *Store) ready() error {
 
 const reflexColumns = `id, name, signature, language, entry, args_schema_json,
 	source, version, status, confidence, hit_count, confirm_count, fail_count,
-	created_at, updated_at`
+	status_reason, created_at, updated_at`
+
+// sqlExecer is satisfied by both *sql.DB and *sql.Tx, so the Save upsert can run
+// standalone or inside Promote's transaction without duplicating its SQL.
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
 // Save upserts one reflex by ID. The created_at timestamp is preserved on
 // update; every other field, including the counters, is replaced.
@@ -154,13 +174,18 @@ func (s *Store) Save(ctx context.Context, r Reflex) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
+	return saveReflex(ctx, s.db, r)
+}
+
+// saveReflex is the shared upsert behind Save and Promote.
+func saveReflex(ctx context.Context, db sqlExecer, r Reflex) error {
 	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Signature) == "" {
 		return fmt.Errorf("%w: reflex id and signature are required", ErrInvalid)
 	}
 	now := time.Now().UTC().Format(reflexTimeLayout)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO reflexes (`+reflexColumns+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   name=excluded.name,
   signature=excluded.signature,
@@ -174,10 +199,11 @@ ON CONFLICT(id) DO UPDATE SET
   hit_count=excluded.hit_count,
   confirm_count=excluded.confirm_count,
   fail_count=excluded.fail_count,
+  status_reason=excluded.status_reason,
   updated_at=excluded.updated_at`,
 		r.ID, r.Name, r.Signature, r.Language, r.Entry, r.ArgsSchema,
 		r.Source, r.Version, r.Status, r.Confidence, r.Hits, r.Confirms,
-		r.Fails, now, now,
+		r.Fails, r.StatusReason, now, now,
 	)
 	if err != nil {
 		return fmt.Errorf("reflex: save reflex: %w", err)
@@ -231,15 +257,18 @@ func (s *Store) Get(ctx context.Context, reflexID string) (*Reflex, error) {
 func scanReflex(sc interface{ Scan(...any) error }) (Reflex, error) {
 	var (
 		r                  Reflex
+		statusReason       sql.NullString
 		createdAt, updated string
 	)
 	if err := sc.Scan(
 		&r.ID, &r.Name, &r.Signature, &r.Language, &r.Entry, &r.ArgsSchema,
 		&r.Source, &r.Version, &r.Status, &r.Confidence, &r.Hits, &r.Confirms,
-		&r.Fails, &createdAt, &updated,
+		&r.Fails, &statusReason, &createdAt, &updated,
 	); err != nil {
 		return Reflex{}, err
 	}
+	// Rows migrated from a pre-T9 catalog have a NULL status_reason.
+	r.StatusReason = statusReason.String
 	return r, nil
 }
 
@@ -315,15 +344,16 @@ FROM reflex_runs WHERE reflex_id = ? ORDER BY created_at, id`, reflexID)
 	return runs, nil
 }
 
-// MarkHit records a successful use: hit_count grows and the consecutive failure
+// MarkHit records a successful use: hit_count grows, the consecutive failure
 // counter resets so an earlier failure streak cannot accumulate across
-// successes.
+// successes, and confidence earns a small bonus (clamped at 1).
 func (s *Store) MarkHit(ctx context.Context, reflexID string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
 	return s.execCounter(ctx, `UPDATE reflexes SET hit_count = hit_count + 1,
-		fail_count = 0, updated_at = ? WHERE id = ?`, reflexID)
+		fail_count = 0, confidence = MIN(1.0, confidence + 0.05),
+		updated_at = ? WHERE id = ?`, reflexID)
 }
 
 // MarkFail increments the consecutive failure counter and returns its new
@@ -343,6 +373,7 @@ func (s *Store) MarkFail(ctx context.Context, reflexID string) (int, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `UPDATE reflexes SET fail_count = fail_count + 1,
+		confidence = MAX(0.0, confidence - 0.1),
 		updated_at = ? WHERE id = ?`, time.Now().UTC().Format(reflexTimeLayout), id); err != nil {
 		return 0, fmt.Errorf("reflex: mark fail: %w", err)
 	}
@@ -370,9 +401,11 @@ func (s *Store) ResetFails(ctx context.Context, reflexID string) error {
 		updated_at = ? WHERE id = ?`, reflexID)
 }
 
-// Quarantine retires a reflex from matching until a human or a later replay
-// promotion reactivates it.
-func (s *Store) Quarantine(ctx context.Context, reflexID string) error {
+// Quarantine removes a reflex from matching until a human or a later replay
+// promotion reactivates it. The optional reason (the first value is used) is
+// persisted so the catalog explains why the reflex stopped matching; existing
+// one-argument callers keep compiling.
+func (s *Store) Quarantine(ctx context.Context, reflexID string, reason ...string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
@@ -380,11 +413,135 @@ func (s *Store) Quarantine(ctx context.Context, reflexID string) error {
 	if id == "" {
 		return fmt.Errorf("%w: reflex id is required", ErrInvalid)
 	}
+	statusReason := ""
+	if len(reason) > 0 {
+		statusReason = reason[0]
+	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE reflexes SET status = 'quarantined',
-		updated_at = ? WHERE id = ?`, time.Now().UTC().Format(reflexTimeLayout), id); err != nil {
+		status_reason = ?, updated_at = ? WHERE id = ?`,
+		statusReason, time.Now().UTC().Format(reflexTimeLayout), id); err != nil {
 		return fmt.Errorf("reflex: quarantine: %w", err)
 	}
 	return nil
+}
+
+// Retire removes a reflex from matching permanently while keeping the row and
+// every recorded run. It never deletes history.
+func (s *Store) Retire(ctx context.Context, reflexID, reason string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(reflexID)
+	if id == "" {
+		return fmt.Errorf("%w: reflex id is required", ErrInvalid)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE reflexes SET status = 'retired',
+		status_reason = ?, updated_at = ? WHERE id = ?`,
+		reason, time.Now().UTC().Format(reflexTimeLayout), id); err != nil {
+		return fmt.Errorf("reflex: retire: %w", err)
+	}
+	return nil
+}
+
+// Promote validates a replay-clean candidate, assigns the next version for its
+// name, retires any currently active predecessor, and persists the new reflex.
+// The retirement and insert share one transaction, so a version bump is atomic.
+func (s *Store) Promote(ctx context.Context, c Candidate, parity Parity) (Reflex, error) {
+	if err := s.ready(); err != nil {
+		return Reflex{}, err
+	}
+	if parity.Mismatched > 0 || parity.Matched == 0 {
+		return Reflex{}, fmt.Errorf("%w: %s", ErrParityMismatch, parityFailureReason(parity))
+	}
+
+	name := strings.TrimSpace(c.Name)
+	signature := strings.TrimSpace(c.Signature)
+	source := strings.TrimSpace(c.Source)
+	if name == "" || signature == "" || source == "" {
+		return Reflex{}, fmt.Errorf("%w: candidate name, signature and source are required", ErrInvalid)
+	}
+	if err := StaticCheck(source); err != nil {
+		return Reflex{}, err
+	}
+	if !strings.Contains(source, "function run(") {
+		return Reflex{}, fmt.Errorf("%w: candidate %q is missing the function run entry", ErrInvalid, name)
+	}
+	if !hasTerminator(source) {
+		return Reflex{}, fmt.Errorf("%w: candidate %q must finish, stop or defer", ErrInvalid, name)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Reflex{}, fmt.Errorf("reflex: begin promote: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0) FROM reflexes WHERE name = ?`, name).Scan(&current); err != nil {
+		return Reflex{}, fmt.Errorf("reflex: read current version: %w", err)
+	}
+	version := current + 1
+	id := fmt.Sprintf("%s-v%d-%s", name, version, sourceDigest(source))
+
+	// Retire active predecessors by name; quarantined and retired rows are left
+	// untouched, and reflex_runs is never modified.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE reflexes SET status = 'retired', status_reason = ?, updated_at = ?
+		 WHERE name = ? AND status = 'active'`,
+		"superseded by "+id, time.Now().UTC().Format(reflexTimeLayout), name); err != nil {
+		return Reflex{}, fmt.Errorf("reflex: retire predecessors: %w", err)
+	}
+
+	row := Reflex{
+		ID:         id,
+		Name:       name,
+		Signature:  signature,
+		Language:   "javascript",
+		Entry:      "run",
+		ArgsSchema: c.ArgsSchema,
+		Source:     source,
+		Version:    version,
+		Status:     "active",
+		Confidence: 0.5,
+	}
+	if err := saveReflex(ctx, tx, row); err != nil {
+		return Reflex{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Reflex{}, fmt.Errorf("reflex: commit promote: %w", err)
+	}
+
+	persisted, err := s.Get(ctx, id)
+	if err != nil {
+		return Reflex{}, err
+	}
+	if persisted == nil {
+		return Reflex{}, fmt.Errorf("reflex: promoted reflex %s not found", id)
+	}
+	return *persisted, nil
+}
+
+// parityFailureReason explains why a Parity cannot be promoted.
+func parityFailureReason(p Parity) string {
+	if p.Mismatched > 0 {
+		reason := fmt.Sprintf("%d of %d replayed claims mismatched", p.Mismatched, p.Matched+p.Mismatched)
+		if len(p.Reasons) > 0 {
+			reason += ": " + p.Reasons[0]
+		}
+		return reason
+	}
+	return "no replayed claim matched"
+}
+
+// sourceDigest is the 8-hex-character content fingerprint embedded in a
+// promoted reflex ID.
+func sourceDigest(src string) string {
+	sum := sha256.Sum256([]byte(src))
+	return hex.EncodeToString(sum[:4])
 }
 
 func (s *Store) execCounter(ctx context.Context, query, reflexID string) error {

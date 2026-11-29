@@ -414,6 +414,82 @@ func TestRuntimeFinishCanStop(t *testing.T) {
 	}
 }
 
+// TestRuntimeFinishEmitsVerdict verifies the structured finish form accepts an
+// optional verdict object and maps bool/choice/score onto Outcome.Verdict. A
+// verdict object with none of the three fields is a JS error.
+func TestRuntimeFinishEmitsVerdict(t *testing.T) {
+	rt := &Runtime{DefaultTimeout: time.Second}
+	ctx := context.Background()
+
+	t.Run("bool-only", func(t *testing.T) {
+		out, err := rt.Run(ctx,
+			`function run(a) { finish({fact: "checked", verdict: {bool: true}}); }`, testInput(t))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Fact != "checked" {
+			t.Fatalf("Fact = %q, want checked", out.Fact)
+		}
+		if out.Verdict == nil || out.Verdict.Bool == nil || !*out.Verdict.Bool {
+			t.Fatalf("Verdict = %+v, want Bool true", out.Verdict)
+		}
+		if out.Verdict.Choice != "" || out.Verdict.Score != nil {
+			t.Fatalf("Verdict = %+v, want choice/score absent", out.Verdict)
+		}
+	})
+
+	t.Run("choice-only", func(t *testing.T) {
+		out, err := rt.Run(ctx,
+			`function run(a) { finish({fact: "checked", verdict: {choice: "allow"}}); }`, testInput(t))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Verdict == nil || out.Verdict.Choice != "allow" {
+			t.Fatalf("Verdict = %+v, want choice allow", out.Verdict)
+		}
+		if out.Verdict.Bool != nil || out.Verdict.Score != nil {
+			t.Fatalf("Verdict = %+v, want bool/score absent", out.Verdict)
+		}
+	})
+
+	t.Run("score-only", func(t *testing.T) {
+		out, err := rt.Run(ctx,
+			`function run(a) { finish({fact: "checked", verdict: {score: 0.9}}); }`, testInput(t))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Verdict == nil || out.Verdict.Score == nil || *out.Verdict.Score != 0.9 {
+			t.Fatalf("Verdict = %+v, want score 0.9", out.Verdict)
+		}
+		if out.Verdict.Bool != nil || out.Verdict.Choice != "" {
+			t.Fatalf("Verdict = %+v, want bool/choice absent", out.Verdict)
+		}
+	})
+
+	t.Run("all-fields-and-stop", func(t *testing.T) {
+		out, err := rt.Run(ctx,
+			`function run(a) { finish({fact: "checked", verdict: {bool: false, choice: "defer", score: 0.25}, stop: true}); }`, testInput(t))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Verdict == nil || out.Verdict.Bool == nil || *out.Verdict.Bool ||
+			out.Verdict.Choice != "defer" || out.Verdict.Score == nil || *out.Verdict.Score != 0.25 {
+			t.Fatalf("Verdict = %+v, want all three fields", out.Verdict)
+		}
+		if !out.Stop {
+			t.Fatal("structured finish must still honour stop:true")
+		}
+	})
+
+	t.Run("missing-verdict-fields", func(t *testing.T) {
+		_, err := rt.Run(ctx,
+			`function run(a) { finish({fact: "checked", verdict: {}}); }`, testInput(t))
+		if err == nil {
+			t.Fatal("finish with an empty verdict object must be a JS error")
+		}
+	})
+}
+
 // canonicalDigest independently recomputes the canonical evidence output
 // digest, mirroring evidence's fixed struct so the test does not depend on
 // reflex's private helper.

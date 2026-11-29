@@ -128,14 +128,22 @@ func (s *runState) result() (intentional bool, cause error) {
 // Run executes src against in. Every call gets a fresh VM: no JavaScript state
 // leaks between invocations.
 func (r *Runtime) Run(ctx context.Context, src string, in Input) (Outcome, error) {
-	var out Outcome
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if strings.TrimSpace(in.ProjectID) == "" ||
 		strings.TrimSpace(in.SandboxID) == "" ||
 		strings.TrimSpace(in.Workdir) == "" {
-		return out, fmt.Errorf("%w: project id, sandbox id and workdir are required", ErrInvalid)
+		return Outcome{}, fmt.Errorf("%w: project id, sandbox id and workdir are required", ErrInvalid)
+	}
+	return r.run(ctx, src, in)
+}
+
+// run is the shared execution path. It skips the project/sandbox/workdir
+// preconditions so replay can evaluate a recorded claim against a Runtime whose
+// Exec is already bound to the real sandbox (Input carries only the claim's
+// ProjectID). Public callers must go through Run.
+func (r *Runtime) run(ctx context.Context, src string, in Input) (Outcome, error) {
+	var out Outcome
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	// Static screen before touching the VM.
@@ -309,19 +317,27 @@ func installPrimitives(ctx context.Context, vm *goja.Runtime, r *Runtime, st *ru
 		// fact into graph/prompt state.
 		arg := call.Argument(0)
 
-		// Additive structured form: finish({fact: "...", stop: true}) reports a
-		// fact and asks the runner to end the current chain in one call. stop()
-		// alone cannot carry a fact, and the plain finish(fact) form cannot set
-		// Stop; a reflex that must both refute and explain itself needs this.
-		// Only an object that carries both keys opts in, so finish() with any
-		// other value keeps the original string-coercion behaviour.
+		// Additive structured form: finish({fact: "...", stop: true, verdict:
+		// {...}}) reports a fact, optionally asks the runner to end the current
+		// chain, and optionally reports a verdict. stop() alone cannot carry a
+		// fact, the plain finish(fact) form cannot set Stop or a verdict, and a
+		// reflex that must both refute and explain itself needs this. An object
+		// opts in when it carries a fact plus a stop or verdict key; any other
+		// value keeps the original string-coercion behaviour.
 		if obj, ok := arg.(*goja.Object); ok {
 			factVal := obj.Get("fact")
 			stopVal := obj.Get("stop")
-			if factVal != nil && stopVal != nil &&
-				!goja.IsUndefined(factVal) && !goja.IsNull(factVal) {
+			verdictVal := obj.Get("verdict")
+			hasFact := factVal != nil && !goja.IsUndefined(factVal) && !goja.IsNull(factVal)
+			hasVerdict := verdictVal != nil && !goja.IsUndefined(verdictVal) && !goja.IsNull(verdictVal)
+			if hasFact && (stopVal != nil || hasVerdict) {
 				out.Fact, _ = capText(fmt.Sprint(factVal), maxOutput)
-				out.Stop = stopVal.ToBoolean()
+				if hasVerdict {
+					out.Verdict = verdictFromValue(vm, verdictVal)
+				}
+				if stopVal != nil && !goja.IsUndefined(stopVal) && !goja.IsNull(stopVal) {
+					out.Stop = stopVal.ToBoolean()
+				}
 				st.markIntentional(nil)
 				vm.Interrupt(interruptSentinel{})
 				return goja.Undefined()
@@ -333,6 +349,57 @@ func installPrimitives(ctx context.Context, vm *goja.Runtime, r *Runtime, st *ru
 		vm.Interrupt(interruptSentinel{})
 		return goja.Undefined()
 	})
+}
+
+// verdictFromValue parses the structured finish verdict object. At least one of
+// bool, choice or score must be present; a wrong type or an empty object throws
+// a JS TypeError so the script fails loudly instead of silently reporting no
+// verdict.
+func verdictFromValue(vm *goja.Runtime, v goja.Value) *VerdictInput {
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError("%s", "reflex: verdict must be an object"))
+	}
+	vi := &VerdictInput{}
+	found := false
+	if bv := obj.Get("bool"); isDefinedValue(bv) {
+		b, ok := bv.Export().(bool)
+		if !ok {
+			panic(vm.NewTypeError("%s", "reflex: verdict.bool must be a boolean"))
+		}
+		vi.Bool = &b
+		found = true
+	}
+	if cv := obj.Get("choice"); isDefinedValue(cv) {
+		s, ok := cv.Export().(string)
+		if !ok {
+			panic(vm.NewTypeError("%s", "reflex: verdict.choice must be a string"))
+		}
+		vi.Choice = s
+		found = true
+	}
+	if sv := obj.Get("score"); isDefinedValue(sv) {
+		var score float64
+		switch n := sv.Export().(type) {
+		case int64:
+			score = float64(n)
+		case float64:
+			score = n
+		default:
+			panic(vm.NewTypeError("%s", "reflex: verdict.score must be a number"))
+		}
+		vi.Score = &score
+		found = true
+	}
+	if !found {
+		panic(vm.NewTypeError("%s", "reflex: verdict requires at least one of bool, choice or score"))
+	}
+	return vi
+}
+
+// isDefinedValue reports whether v is present and neither undefined nor null.
+func isDefinedValue(v goja.Value) bool {
+	return v != nil && !goja.IsUndefined(v) && !goja.IsNull(v)
 }
 
 // executeTool implements execute({name, arguments}): binding judge first, then

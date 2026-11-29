@@ -1,0 +1,152 @@
+package reflex
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"AIxVuln/decision"
+)
+
+// maxParityReasons bounds how many mismatch explanations Replay retains. A
+// pathological replay can mismatch on every claim; the Reasons slice is for
+// human diagnosis, so after the cap the counter keeps growing but the text
+// stops. Twenty is enough to characterise a failure mode without bloating a
+// promotion error.
+const maxParityReasons = 20
+
+// Parity summarises a replay: how many recorded claims the reflex reproduced
+// exactly and how many it did not. Reasons carries up to maxParityReasons
+// human-readable mismatch explanations in input order. A candidate may be
+// promoted only when Matched > 0 and Mismatched == 0.
+type Parity struct {
+	Matched    int
+	Mismatched int
+	Reasons    []string
+}
+
+// addReason records one mismatch explanation, respecting the reason cap.
+func (p *Parity) addReason(reason string) {
+	if len(p.Reasons) < maxParityReasons {
+		p.Reasons = append(p.Reasons, reason)
+	}
+}
+
+// Replay runs src against every recorded claim in input order and compares the
+// outcome with the decision the LLM path produced. It is the promotion gate: a
+// non-zero-Mismatched Parity must never be promoted.
+//
+// The Runtime is caller-supplied because production replay needs an Exec bound
+// to the real sandbox. SandboxID and Workdir are deliberately left empty: replay
+// re-evaluates a recorded claim, not a live target. A Run error is a mismatch,
+// not a Replay error; the only non-nil errors are invalid inputs.
+func Replay(ctx context.Context, rt *Runtime, src string, claims []decision.Record) (Parity, error) {
+	var parity Parity
+	if rt == nil {
+		return parity, fmt.Errorf("%w: replay requires a runtime", ErrInvalid)
+	}
+	if strings.TrimSpace(src) == "" {
+		return parity, fmt.Errorf("%w: replay source is required", ErrInvalid)
+	}
+	if len(claims) == 0 {
+		return parity, fmt.Errorf("%w: replay requires at least one claim", ErrInvalid)
+	}
+	if err := StaticCheck(src); err != nil {
+		return parity, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	for _, claim := range claims {
+		args := claim.Claim.Features
+		if args == nil {
+			args = map[string]any{}
+		}
+		out, runErr := rt.run(ctx, src, Input{
+			ProjectID: claim.Claim.ProjectID,
+			Args:      args,
+		})
+		if runErr != nil {
+			parity.Mismatched++
+			parity.addReason(replayReason(claim, Outcome{}, runErr))
+			continue
+		}
+		if claimOutcomeMatches(claim.Result, out) {
+			parity.Matched++
+			continue
+		}
+		parity.Mismatched++
+		parity.addReason(replayReason(claim, out, nil))
+	}
+	return parity, nil
+}
+
+// claimOutcomeMatches applies the replay comparison rule. A non-empty recorded
+// choice is decisive; the synthetic "stop" and "defer" choices compare against
+// the corresponding Outcome signals. Otherwise the recorded bool is decisive.
+func claimOutcomeMatches(result decision.Result, out Outcome) bool {
+	if result.Choice != "" {
+		if out.Verdict != nil && out.Verdict.Choice == result.Choice {
+			return true
+		}
+		switch result.Choice {
+		case "stop":
+			return out.Stop
+		case "defer":
+			return out.Defer
+		}
+		return false
+	}
+	return out.Verdict != nil && out.Verdict.Bool != nil && *out.Verdict.Bool == result.Bool
+}
+
+// replayReason renders one mismatch explanation as
+// "<claimID>: expected ..., got ...".
+func replayReason(claim decision.Record, out Outcome, runErr error) string {
+	id := strings.TrimSpace(claim.Claim.ID)
+	if id == "" {
+		id = "<unknown>"
+	}
+	got := describeOutcome(out)
+	if runErr != nil {
+		got = "error: " + runErr.Error()
+	}
+	return fmt.Sprintf("%s: expected %s, got %s", id, describeExpected(claim.Result), got)
+}
+
+// describeExpected renders the recorded decision in the same vocabulary as
+// describeOutcome.
+func describeExpected(result decision.Result) string {
+	if result.Choice != "" {
+		return fmt.Sprintf("choice %q", result.Choice)
+	}
+	return fmt.Sprintf("bool %t", result.Bool)
+}
+
+// describeOutcome renders what the reflex actually reported.
+func describeOutcome(out Outcome) string {
+	if out.Verdict != nil {
+		parts := make([]string, 0, 3)
+		if out.Verdict.Bool != nil {
+			parts = append(parts, fmt.Sprintf("bool %t", *out.Verdict.Bool))
+		}
+		if out.Verdict.Choice != "" {
+			parts = append(parts, fmt.Sprintf("choice %q", out.Verdict.Choice))
+		}
+		if out.Verdict.Score != nil {
+			parts = append(parts, fmt.Sprintf("score %g", *out.Verdict.Score))
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+	}
+	switch {
+	case out.Stop:
+		return "stop"
+	case out.Defer:
+		return "defer"
+	default:
+		return "no verdict"
+	}
+}

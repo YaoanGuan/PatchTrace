@@ -2,8 +2,10 @@ package reflex
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -221,6 +223,276 @@ func TestStoreRejectsEmptyLookups(t *testing.T) {
 	}
 	if _, err := store.Get(ctx, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Get empty id error = %v, want ErrInvalid", err)
+	}
+}
+
+// promoteCandidate is a valid, statically clean reflex source used by the
+// promotion tests.
+func promoteCandidate(name, signature string) Candidate {
+	return Candidate{
+		Name:       name,
+		Signature:  signature,
+		Source:     `function run(a, read, step, occurrence) { finish({fact: "ok", verdict: {choice: "allow"}}); }`,
+		ArgsSchema: `{"type":"object"}`,
+	}
+}
+
+// TestPromoteIncrementsVersion pins versioned promotion: a second promotion of
+// the same name creates v2, retires v1 with a superseded reason, keeps the v1
+// row and its run history, and makes Active resolve the new version.
+func TestPromoteIncrementsVersion(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	cand := promoteCandidate("allow_candidate", "sig-allow")
+
+	v1, err := store.Promote(ctx, cand, Parity{Matched: 3})
+	if err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	if v1.Version != 1 || v1.Status != "active" || v1.Language != "javascript" || v1.Entry != "run" {
+		t.Fatalf("v1 = %+v, want version 1 active javascript/run", v1)
+	}
+	if v1.Confidence != 0.5 {
+		t.Fatalf("v1 confidence = %v, want 0.5", v1.Confidence)
+	}
+	if !strings.HasPrefix(v1.ID, "allow_candidate-v1-") {
+		t.Fatalf("v1 id = %q, want allow_candidate-v1-<hash>", v1.ID)
+	}
+
+	if err := store.RecordRun(ctx, Run{ID: "run-1", ReflexID: v1.ID, ProjectID: "p1", Success: true}); err != nil {
+		t.Fatalf("RecordRun: %v", err)
+	}
+
+	v2, err := store.Promote(ctx, cand, Parity{Matched: 2})
+	if err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	if v2.Version != 2 || v2.ID == v1.ID {
+		t.Fatalf("v2 = %+v, want a distinct version 2 row", v2)
+	}
+	if !strings.HasPrefix(v2.ID, "allow_candidate-v2-") {
+		t.Fatalf("v2 id = %q, want allow_candidate-v2-<hash>", v2.ID)
+	}
+
+	old, err := store.Get(ctx, v1.ID)
+	if err != nil {
+		t.Fatalf("Get v1: %v", err)
+	}
+	if old == nil {
+		t.Fatal("v1 row was deleted")
+	}
+	if old.Status != "retired" {
+		t.Fatalf("v1 status = %q, want retired", old.Status)
+	}
+	if !strings.Contains(old.StatusReason, v2.ID) {
+		t.Fatalf("v1 status_reason = %q, want superseded by %s", old.StatusReason, v2.ID)
+	}
+
+	active, err := store.Active(ctx, "sig-allow")
+	if err != nil {
+		t.Fatalf("Active: %v", err)
+	}
+	if active == nil || active.ID != v2.ID {
+		t.Fatalf("Active = %+v, want %s", active, v2.ID)
+	}
+
+	runs, err := store.ListRuns(ctx, v1.ID)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].ID != "run-1" {
+		t.Fatalf("v1 run history = %+v, want run-1 preserved", runs)
+	}
+
+	t.Run("rejects invalid candidates", func(t *testing.T) {
+		if _, err := store.Promote(ctx, cand, Parity{}); !errors.Is(err, ErrParityMismatch) {
+			t.Fatalf("Promote without matches error = %v, want ErrParityMismatch", err)
+		}
+
+		missingName := cand
+		missingName.Name = "  "
+		if _, err := store.Promote(ctx, missingName, Parity{Matched: 1}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Promote empty name error = %v, want ErrInvalid", err)
+		}
+		noTerminator := cand
+		noTerminator.Source = `function run(a) { var x = 1; }`
+		if _, err := store.Promote(ctx, noTerminator, Parity{Matched: 1}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Promote without terminator error = %v, want ErrInvalid", err)
+		}
+		badSource := cand
+		badSource.Source = `function run(a) { eval("1"); }`
+		if _, err := store.Promote(ctx, badSource, Parity{Matched: 1}); err == nil {
+			t.Fatal("Promote accepted a statically forbidden source")
+		}
+	})
+}
+
+// TestQuarantineStopsMatching verifies that Quarantine removes a reflex from
+// matching while keeping the row readable, and persists the reason.
+func TestQuarantineStopsMatching(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	if err := store.Save(ctx, testReflex("r1", "sig-1", 1, "active")); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if active, err := store.Active(ctx, "sig-1"); err != nil || active == nil {
+		t.Fatalf("Active before quarantine = %+v/%v, want r1", active, err)
+	}
+
+	if err := store.Quarantine(ctx, "r1", "parity"); err != nil {
+		t.Fatalf("Quarantine: %v", err)
+	}
+	if active, err := store.Active(ctx, "sig-1"); err != nil || active != nil {
+		t.Fatalf("Active after quarantine = %+v/%v, want nil/nil", active, err)
+	}
+	got, err := store.Get(ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got == nil || got.Status != "quarantined" || got.StatusReason != "parity" {
+		t.Fatalf("Get = %+v, want quarantined with reason parity", got)
+	}
+
+	t.Run("legacy schema migrates", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "legacy.db")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("open legacy: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE reflexes (
+		  id TEXT PRIMARY KEY, name TEXT, signature TEXT, language TEXT, entry TEXT,
+		  args_schema_json TEXT, source TEXT, version INTEGER, status TEXT, confidence REAL,
+		  hit_count INTEGER, confirm_count INTEGER, fail_count INTEGER,
+		  created_at TEXT, updated_at TEXT);`); err != nil {
+			t.Fatalf("create legacy schema: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO reflexes VALUES
+		  ('old', 'old', 'sig-old', 'js', 'run', '{}', 'function run(a) { finish("x"); }',
+		   1, 'active', 0.5, 0, 0, 0, '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z')`); err != nil {
+			t.Fatalf("insert legacy row: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close legacy: %v", err)
+		}
+
+		legacy, err := OpenStore(path)
+		if err != nil {
+			t.Fatalf("OpenStore legacy: %v", err)
+		}
+		defer func() { _ = legacy.Close() }()
+		got, err := legacy.Get(ctx, "old")
+		if err != nil || got == nil {
+			t.Fatalf("Get legacy = %+v/%v, want the migrated row", got, err)
+		}
+		if err := legacy.Quarantine(ctx, "old", "legacy-check"); err != nil {
+			t.Fatalf("Quarantine legacy: %v", err)
+		}
+		if got, err = legacy.Get(ctx, "old"); err != nil || got.StatusReason != "legacy-check" {
+			t.Fatalf("legacy status_reason = %+v/%v", got, err)
+		}
+	})
+}
+
+// TestConfidenceUpdatesOnHit pins the confidence policy: +0.05 per hit,
+// -0.1 per fail, ResetFails leaves confidence alone, and both bounds clamp.
+func TestConfidenceUpdatesOnHit(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	r := testReflex("r1", "sig-1", 1, "active")
+	r.Confidence = 0.5
+	if err := store.Save(ctx, r); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := store.MarkHit(ctx, "r1"); err != nil {
+			t.Fatalf("MarkHit #%d: %v", i+1, err)
+		}
+	}
+	got, err := store.Get(ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get after hits: %v", err)
+	}
+	if diff := got.Confidence - 0.6; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("confidence after two hits = %v, want 0.6", got.Confidence)
+	}
+	if _, err := store.MarkFail(ctx, "r1"); err != nil {
+		t.Fatalf("MarkFail: %v", err)
+	}
+	if got, err = store.Get(ctx, "r1"); err != nil {
+		t.Fatalf("Get after fail: %v", err)
+	}
+	if diff := got.Confidence - 0.5; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("confidence after fail = %v, want 0.5", got.Confidence)
+	}
+	if err := store.ResetFails(ctx, "r1"); err != nil {
+		t.Fatalf("ResetFails: %v", err)
+	}
+	if got, err = store.Get(ctx, "r1"); err != nil {
+		t.Fatalf("Get after reset: %v", err)
+	}
+	if diff := got.Confidence - 0.5; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("confidence changed by ResetFails: %v, want 0.5", got.Confidence)
+	}
+
+	high := testReflex("r2", "sig-2", 1, "active")
+	high.Confidence = 1
+	if err := store.Save(ctx, high); err != nil {
+		t.Fatalf("Save high: %v", err)
+	}
+	if err := store.MarkHit(ctx, "r2"); err != nil {
+		t.Fatalf("MarkHit high: %v", err)
+	}
+	if got, err = store.Get(ctx, "r2"); err != nil || got.Confidence != 1 {
+		t.Fatalf("confidence clamp high = %+v/%v, want 1", got, err)
+	}
+
+	low := testReflex("r3", "sig-3", 1, "active")
+	low.Confidence = 0
+	if err := store.Save(ctx, low); err != nil {
+		t.Fatalf("Save low: %v", err)
+	}
+	if _, err := store.MarkFail(ctx, "r3"); err != nil {
+		t.Fatalf("MarkFail low: %v", err)
+	}
+	if got, err = store.Get(ctx, "r3"); err != nil || got.Confidence != 0 {
+		t.Fatalf("confidence clamp low = %+v/%v, want 0", got, err)
+	}
+}
+
+// TestRetireKeepsHistory verifies that Retire only flips status/reason: the row
+// and its runs survive, and Active no longer resolves it.
+func TestRetireKeepsHistory(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	if err := store.Save(ctx, testReflex("r1", "sig-1", 1, "active")); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if err := store.RecordRun(ctx, Run{ID: "run-1", ReflexID: "r1", ProjectID: "p1", Success: true}); err != nil {
+		t.Fatalf("RecordRun: %v", err)
+	}
+	if err := store.Retire(ctx, "r1", "manual review"); err != nil {
+		t.Fatalf("Retire: %v", err)
+	}
+
+	got, err := store.Get(ctx, "r1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got == nil || got.Status != "retired" || got.StatusReason != "manual review" {
+		t.Fatalf("Get = %+v, want retired with reason", got)
+	}
+	runs, err := store.ListRuns(ctx, "r1")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].ID != "run-1" {
+		t.Fatalf("ListRuns = %+v, want the run preserved", runs)
+	}
+	if active, err := store.Active(ctx, "sig-1"); err != nil || active != nil {
+		t.Fatalf("Active after retire = %+v/%v, want nil/nil", active, err)
 	}
 }
 
