@@ -3,6 +3,7 @@ package reflexopt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -521,6 +522,35 @@ func TestOptimizerCostsCounted(t *testing.T) {
 		}
 		if spent != want {
 			t.Fatalf("accumulated spend = %d, want %d", spent, want)
+		}
+	})
+
+	t.Run("pre-response failure is not billed", func(t *testing.T) {
+		var spent int64
+		judgeCalls := 0
+		o := &Optimizer{
+			SampleRate: 1,
+			Complete: func(context.Context, string) (string, error) {
+				return "", errors.New("upstream timeout")
+			},
+			Judge: func(context.Context, string, string, []reflex.Run) (ABResult, error) {
+				judgeCalls++
+				return ABResult{Winner: "candidate"}, nil
+			},
+			Spend: func(_ context.Context, tokens int64) { spent += tokens },
+		}
+		cand, err := o.MaybeOptimize(ctx, current, []reflex.Run{{ID: "run-1", ClaimID: "claim-1"}})
+		if err == nil {
+			t.Fatal("MaybeOptimize error = nil, want the completion error")
+		}
+		if cand != nil {
+			t.Fatalf("candidate = %v, want nil", cand)
+		}
+		if spent != 0 {
+			t.Fatalf("spent = %d, want 0 for a pre-response failure", spent)
+		}
+		if judgeCalls != 0 {
+			t.Fatalf("judge calls = %d, want 0", judgeCalls)
 		}
 	})
 }

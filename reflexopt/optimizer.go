@@ -69,8 +69,9 @@ type Optimizer struct {
 	// Store is the optional reflex catalog. When set, a winning candidate is
 	// promoted there.
 	Store *reflex.Store
-	// Spend records completion token cost. It is nil-safe and called once per
-	// completion, accepted or rejected.
+	// Spend records received-completion token cost. It is nil-safe and called
+	// once per completion that returned a response, including a response that is
+	// later rejected; it is not called when Complete fails before producing one.
 	Spend func(ctx context.Context, tokens int64)
 	// Timeout bounds the bypass completion. Zero means 60s.
 	Timeout time.Duration
@@ -78,7 +79,7 @@ type Optimizer struct {
 
 // MaybeOptimize returns a winning candidate rewrite, or (nil, nil) when the
 // sample gate says this run is not eligible or the A/B judge did not report a
-// clean win. Every completion attempt is charged through Spend.
+// clean win. Every completion that returns a response is charged through Spend.
 //
 // It returns an error only when an attempt was made but was unusable
 // (configuration, completion, parsing, static screen or promotion failure), or
@@ -116,14 +117,17 @@ func (o *Optimizer) MaybeOptimize(ctx context.Context, r reflex.Reflex, samples 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	response, completeErr := o.Complete(callCtx, prompt)
+	if completeErr != nil {
+		// A failure that never produced a response consumed no billable output;
+		// charging it would inflate the token ledger V3-R12 requires to be exact.
+		return nil, fmt.Errorf("reflexopt: complete: %w", completeErr)
+	}
 
-	// Bill every completion, including one that errored or later fails parsing.
+	// Bill every received completion, including one that later fails parsing or
+	// the static screen: those tokens were actually produced and consumed.
 	tokens := int64((len(prompt) + len(response) + 3) / 4)
 	if o.Spend != nil {
 		o.Spend(ctx, tokens)
-	}
-	if completeErr != nil {
-		return nil, fmt.Errorf("reflexopt: complete: %w", completeErr)
 	}
 
 	source, err := parseOptimizedSource(response)
