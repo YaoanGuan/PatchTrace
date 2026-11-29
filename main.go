@@ -3,6 +3,7 @@ package main
 import (
 	"AIxVuln/Web"
 	"AIxVuln/dispatch"
+	"AIxVuln/dockerManager"
 	"AIxVuln/graphserver"
 	"AIxVuln/misc"
 	"AIxVuln/toolCalling"
@@ -93,6 +94,10 @@ func main() {
 type graphLane struct {
 	dispatcher *dispatch.Dispatcher
 	done       <-chan struct{}
+	// v3 is the composed decision/reflex stack. main owns it and closes it only
+	// after the dispatcher has stopped, because the executor and planner hold its
+	// claim and reflex stores.
+	v3 *dispatch.V3Components
 	// shutdownTimeout bounds each wait. Zero means the default. It is a field
 	// so tests can prove a stuck driver cannot hang process exit.
 	shutdownTimeout time.Duration
@@ -113,29 +118,39 @@ func (l *graphLane) shutdown(cancel context.CancelFunc) {
 	if cancel != nil {
 		cancel()
 	}
-	if l == nil || l.dispatcher == nil {
+	if l == nil {
 		return
 	}
-	timeout := l.shutdownTimeout
-	if timeout <= 0 {
-		timeout = defaultGraphLaneShutdownTimeout
+	if l.dispatcher != nil {
+		timeout := l.shutdownTimeout
+		if timeout <= 0 {
+			timeout = defaultGraphLaneShutdownTimeout
+		}
+		if l.done != nil && !waitGraphLane(l.done, timeout) {
+			misc.Warn("graph-lane", fmt.Sprintf("等待图调度循环退出超时（%v），继续关闭", timeout), nil)
+		}
+		// Bound the executor drain too: a driver that ignores cancellation must
+		// not hang process exit. On timeout the close below is best-effort and the
+		// warning makes the risk explicit.
+		executorDone := make(chan struct{})
+		go func() {
+			l.dispatcher.Wait()
+			close(executorDone)
+		}()
+		if !waitGraphLane(executorDone, timeout) {
+			misc.Warn("graph-lane", fmt.Sprintf("等待图调度在途任务超时（%v），继续关闭", timeout), nil)
+		}
+		if err := l.dispatcher.Close(); err != nil {
+			misc.Warn("graph-lane", fmt.Sprintf("关闭图调度车道失败: %v", err), nil)
+		}
 	}
-	if l.done != nil && !waitGraphLane(l.done, timeout) {
-		misc.Warn("graph-lane", fmt.Sprintf("等待图调度循环退出超时（%v），继续关闭", timeout), nil)
-	}
-	// Bound the executor drain too: a driver that ignores cancellation must
-	// not hang process exit. On timeout the close below is best-effort and the
-	// warning makes the risk explicit.
-	executorDone := make(chan struct{})
-	go func() {
-		l.dispatcher.Wait()
-		close(executorDone)
-	}()
-	if !waitGraphLane(executorDone, timeout) {
-		misc.Warn("graph-lane", fmt.Sprintf("等待图调度在途任务超时（%v），继续关闭", timeout), nil)
-	}
-	if err := l.dispatcher.Close(); err != nil {
-		misc.Warn("graph-lane", fmt.Sprintf("关闭图调度车道失败: %v", err), nil)
+	// The v3 stores are closed only after the dispatcher has stopped: an
+	// in-flight planner or executor decision may still read them.
+	if l.v3 != nil {
+		if err := l.v3.Close(); err != nil {
+			misc.Warn("graph-lane", fmt.Sprintf("关闭 v3 组件失败: %v", err), nil)
+		}
+		l.v3 = nil
 	}
 }
 
@@ -184,8 +199,31 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 		misc.Info("graph-lane", "图 API 已挂载，调度未启动（模型未配置）", nil)
 		return &graphLane{dispatcher: dispatcher}
 	}
-	dispatcher, err := dispatch.StartLane(ctx, dispatch.LaneOptions{Config: cfg, Complete: complete})
+	opts := dispatch.LaneOptions{Config: cfg, Complete: complete}
+	// v3 is composed only on the scheduling path. Composition is fail-open for
+	// the lane: any error is logged and the lane runs with v3 off, exactly as
+	// before this wave.
+	var v3 *dispatch.V3Components
+	if components, v3Err := dispatch.ComposeV3(dispatch.LoadV3Settings(), dispatch.V3Deps{
+		DataDir:  misc.GetDataDir(),
+		Exec:     dockerManager.NewDockerManager().ExecCapture,
+		Resolve:  dispatch.NewTaskManagerResolver(),
+		Complete: complete,
+		Logf: func(format string, args ...any) {
+			misc.Info("dispatch", fmt.Sprintf(format, args...), nil)
+		},
+	}); v3Err != nil {
+		misc.Warn("graph-lane", fmt.Sprintf("v3 未启用，车道继续按原逻辑运行: %v", v3Err), nil)
+	} else if components != nil {
+		v3 = components
+		v3.Apply(&opts)
+	}
+
+	dispatcher, err := dispatch.StartLane(ctx, opts)
 	if err != nil {
+		if v3 != nil {
+			_ = v3.Close()
+		}
 		misc.Warn("graph-lane", fmt.Sprintf("未启动图调度车道: %v", err), nil)
 		return nil
 	}
@@ -200,5 +238,5 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 			misc.Warn("graph-lane", fmt.Sprintf("图调度车道退出: %v", err), nil)
 		}
 	}()
-	return &graphLane{dispatcher: dispatcher, done: done}
+	return &graphLane{dispatcher: dispatcher, done: done, v3: v3}
 }

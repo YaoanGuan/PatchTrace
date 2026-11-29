@@ -1,6 +1,6 @@
 # PatchTrace v3 执行跟踪（v3_todo）
 
-当前轮次：v3 第 0 轮（文档重写完成，代码未启动）· 2026-11-27
+当前轮次：v3 final review fix wave · 2026-11-29
 规格：`v3_re.md`（V3-R1…R17）· 计划：`v3_task.md`（T0…T16）· 阶段：`v3_方案.md`（C0=A / C1=B / C2=C 剩余）
 
 ## 0. 下一轮唯一动作
@@ -39,9 +39,9 @@ go test ./dispatch/ -run TestReflex -v
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收 |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
-| T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线待 T14/T15） |
-| T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（engagement_mode 接线待 T14/T15） |
-| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（路由依据入库接线待 T14） |
+| T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线已落地：ComposeV3 注入 guardrail + logAuditor） |
+| T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（包级能力；poc_safety_filter/engagement_mode 保留待 T15/T0） |
+| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（生产接线已落地：ComposeV3 构造 KeywordRouter 并挂到 runner；持久化路由仍保留） |
 | T13 | C2 | 旁路优化器 | R12 | G5 | 已验收 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 阻塞（LLM/JEV 凭据与靶场未配置） |
@@ -192,7 +192,7 @@ go test ./dispatch/ -run TestReflex -v
 - [x] 验绿
 - [x] 提交（本地 feature 分支）
 
-说明：`Config.Guardrail/Auditor` 的生产赋值（main.go）不在本 Task 文件范围，待 T14/T15 接线；nil 时行为与今天一致。
+说明：生产接线已在本轮落地——`dispatch/v3.go` 的 `ComposeV3`（`guardrail_enabled=true` 时 `safety.NewRemoteGuardrail` + `logAuditor`）经 `main.startGraphLane` 注入 `Config.Guardrail/Auditor`；nil 时行为与今天一致。
 证据：`go test ./safety/ ./reflex/... ./dispatch/ -race -count=1` → 全 PASS；提交 `3184eed`；review Approved（无 Critical/Important，6 项 Minor 已记录）。
 
 ### T11 POC 分级
@@ -205,7 +205,7 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./safety/ -run TestPOC -v` 5/5 PASS；`go test ./safety/ -race -count=1` PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
 
-说明：`misc.engagement_mode` 的读取与 `Config.Auditor` 生产接线不在本 Task 文件范围，待 T14/T15；本包模式由调用方传入。
+说明：T11 仍为包级能力，`safety.POCGate` 在图车道没有调用点；`misc.poc_safety_filter` 与 `misc.engagement_mode` 已定义但保留（车道接线待 T15/T0）。本包模式由调用方传入。
 
 ### T12 指纹路由
 
@@ -217,7 +217,7 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./fingerprint/ ./reflex/builtin/ -race -count=1` → PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
 
-说明：V3-R11「路由依据入库」以 `RouteRecorder` 接缝交付，具体存储接线待 T14。
+说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `fingerprint_router=true` 时构造 `fingerprint.NewDefaultRouter()` 并经 `ComposeV3` 挂到 `ReflexRunner.Router`；`fingerprint_lookup` 命中写日志。V3-R11「路由依据入库」的 `RouteRecorder` 接缝已交付，持久化路由存储仍保留（待 T15/T0）。
 
 ### T13 旁路优化器
 
@@ -233,13 +233,13 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T14 指标 + JEV 回放
 
-- [ ] `TestV3MetricsShortCircuitRate`、`TestV3MetricsTokensPerVerifiedFinding`、`TestV3MetricsParityFailures`、`TestVerifiedFindingDefinition`、`TestReplayMetrics`、`TestReplayThresholdRecalc`
-- [ ] 验红
-- [ ] `eval/patcheval.go` + `decision/replay.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestV3MetricsShortCircuitRate`、`TestV3MetricsTokensPerVerifiedFinding`、`TestV3MetricsParityFailures`、`TestVerifiedFindingDefinition`、`TestReplayMetrics`、`TestReplayThresholdRecalc`
+- [x] 验红
+- [x] `eval/patcheval.go` + `decision/replay.go`
+- [x] 验绿
+- [x] 提交 `c58608d`
 
-证据：_待填_
+证据：已验证 —— `go test ./decision/ ./eval/ -race -count=1` → `ok AIxVuln/decision 4.662s`、`ok AIxVuln/eval 3.536s`（提交 `c58608d`；本轮 2026-11-29 复跑一致）。`eval/patcheval.go` 仅新增可选指标字段，未改动评分/阈值/finding 逻辑。
 
 ### T15 真实渗透验收
 
@@ -252,9 +252,10 @@ go test ./dispatch/ -run TestReflex -v
 - [ ] 写 `docs/runbooks/cve-2025-3248-v3-run-<date>.md`
 
 阻塞（2026-11-29）：
+- 结构性组合缺口已解决：最终评审 C1 的生产组合已落地——`dispatch/v3.go`（`LoadV3Settings`/`ComposeV3`/`Apply`/`Close`）由 `main.startGraphLane` 在 `graph_lane_enabled` 且模型可用时注入；`TestV3ConfigEndToEndReflexHit` 用真实配置路径 + httptest JEV + fake sandbox 证明一次内置 reflex 命中、零 LLM 调用、`tokens_saved > 0`。
 - 现象：`sqlite3 misc/data/AIxVuln.db` 中 `main_setting.BASE_URL/MODEL/OPENAI_API_KEY` 均为空；`startGraphLane` 在模型未配置时不调度。
 - 原因假设：本 worktree 未提供 LLM/JEV 凭据与 CVE-2025-3248 靶场，真实渗透无法启动；T0 同因阻塞。
-- 需要谁决策：是否提供模型/JEV 配置与靶场地址以执行 T15（A 提供配置继续；B 接受阻塞，以 T14 离线回放指标作为阶段证据）。
+- 需要谁决策：是否提供模型/JEV 配置与靶场地址以执行 T15（A 提供配置继续；B 接受阻塞，以 T14 离线回放指标作为阶段证据）。T0 阻塞状态不变。
 
 ### T16 兼容 + 灰度收口
 
@@ -267,8 +268,19 @@ go test ./dispatch/ -run TestReflex -v
 - [x] 可观测：planner 记录 claim_id/signature/model/threshold/decision；reflex 记录 reflex_id/version/signature/status_reason；证据 hash 落 `reflex_runs`
 - [x] 提交（本地 feature 分支）
 
-说明：`misc/ConfigDB.go` 全部 v3 键在 T4 已加入；`eval/patcheval.go` 的 V3 指标在 T14 以增量字段收口；T16 无新增生产组合代码（Config 注入由调用方完成），flag 全关行为不变。
+说明：`misc/ConfigDB.go` 全部 v3 键在 T4 已加入；`eval/patcheval.go` 的 V3 指标在 T14 以增量字段收口；生产组合现位于 `dispatch/v3.go`，由 `main.startGraphLane` 在 `graph_lane_enabled` 且模型可用时构造并应用（GraphOnly 路径不组合）；flag 全关时 `ComposeV3` 返回 `(nil,nil)`，车道行为不变。
 证据：`CGO_ENABLED=0 go build ./...` → exit 0；`go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race -count=1` → 14 个包全 `ok`（2026-11-29）；提交 `f8d98ed`（最小范围）+ 本次收口。
+
+### v3 生产组合范围（2026-11-29 最终评审修复轮）
+
+- **已组合（`dispatch/v3.go`，经 `main.startGraphLane` 在 `graph_lane_enabled` 时应用）**：
+  - decision：`decision_mode=remote`（`RemoteDecider` + `JevClient`）或 `heuristic`（`HeuristicDecider`，离线、从不自动放行）；`off` 时不注入。
+  - claim 审计：`decision.SQLiteClaimStore`（plan/binding/completion 落 `data/reflex.db`）。
+  - reflex：`reflex.Store` + `builtin.Seed` + `NewMatcher` + `ReflexRunner`（含 `LookupBuiltin`/`SelectBuiltin` 内置选择、`Args` 端到端、`tokens_saved` 估算、approval 不计失败）与 executor 短路。
+  - guardrail：`safety.NewRemoteGuardrail` + `dispatch.logAuditor`（每 `safety.Entry` 一行日志，无新存储）。
+  - fingerprint：`fingerprint.NewDefaultRouter()` 挂到 `ReflexRunner.Router`，`fingerprint_lookup` 命中写日志。
+- **保留（已定义未接线，待 T15/T0）**：`reflex.Generator`/`reflexopt.Optimizer` 的车道调用（`reflex_generate_threshold`、`reflex_sample_rate`）；`safety.POCGate` 调用点（`poc_safety_filter`、`engagement_mode`）；指纹路由依据的持久化存储（`RouteRecorder` 之后）。
+- **兼容**：全部 flag 独立、默认关闭；`ComposeV3` 在全关时返回 `(nil,nil)`，`Apply`/`Close` 对 nil 安全，flag 全关时车道行为逐字节不变。
 
 ## 6. 证据模板
 

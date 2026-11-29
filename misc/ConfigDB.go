@@ -57,10 +57,14 @@ var allDefaults = []configDefault{
 	{Section: "misc", Key: "jev_review_threshold", Value: "0.8"},
 	// reflex_enabled gates the learned-shortcut closed loop.
 	{Section: "misc", Key: "reflex_enabled", Value: "false"},
+	// reflex_generate_threshold / reflex_sample_rate：已定义；车道接线待 T15/T0。
+	// 车道尚未调用 reflex.Generator/reflexopt.Optimizer；保留键以免未来启用时迁移。
 	{Section: "misc", Key: "reflex_generate_threshold", Value: "3"},
 	{Section: "misc", Key: "reflex_sample_rate", Value: "0.1"},
 	// Remaining v3 safety/routing flags.
 	{Section: "misc", Key: "guardrail_enabled", Value: "false"},
+	// poc_safety_filter / engagement_mode：已定义；车道接线待 T15/T0。
+	// 图车道没有 POC 制品执行路径，safety.POCGate 暂无调用点。
 	{Section: "misc", Key: "poc_safety_filter", Value: "false"},
 	{Section: "misc", Key: "fingerprint_router", Value: "false"},
 	{Section: "misc", Key: "engagement_mode", Value: "validation"},
