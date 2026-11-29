@@ -379,6 +379,41 @@ func TestRuntimeCapsFinishFact(t *testing.T) {
 	}
 }
 
+// TestRuntimeFinishCanStop verifies the additive structured finish form:
+// finish({fact, stop}) reports a fact and asks the runner to stop in one call,
+// while finish(fact) and finish({fact, stop:false}) leave Stop false.
+func TestRuntimeFinishCanStop(t *testing.T) {
+	rt := &Runtime{DefaultTimeout: time.Second}
+	ctx := context.Background()
+
+	out, err := rt.Run(ctx, `function run(a) { finish({fact: 'refuted', stop: true}); }`, testInput(t))
+	if err != nil {
+		t.Fatalf("Run structured stop: %v", err)
+	}
+	if out.Fact != "refuted" {
+		t.Fatalf("Fact = %q, want refuted", out.Fact)
+	}
+	if !out.Stop {
+		t.Fatal("finish({fact, stop:true}) must set Stop")
+	}
+
+	out, err = rt.Run(ctx, `function run(a) { finish({fact: 'plain', stop: false}); }`, testInput(t))
+	if err != nil {
+		t.Fatalf("Run structured no-stop: %v", err)
+	}
+	if out.Fact != "plain" || out.Stop {
+		t.Fatalf("finish({fact, stop:false}) = %+v, want fact plain and Stop false", out)
+	}
+
+	out, err = rt.Run(ctx, `function run(a) { finish('legacy'); }`, testInput(t))
+	if err != nil {
+		t.Fatalf("Run legacy finish: %v", err)
+	}
+	if out.Fact != "legacy" || out.Stop {
+		t.Fatalf("finish(string) = %+v, want fact legacy and Stop false", out)
+	}
+}
+
 // canonicalDigest independently recomputes the canonical evidence output
 // digest, mirroring evidence's fixed struct so the test does not depend on
 // reflex's private helper.

@@ -1,0 +1,349 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"AIxVuln/reflex"
+)
+
+// execFunc builds a fake sandbox boundary that records how many times it was
+// called. Tests never touch Docker or the network.
+func execFunc(stdout, stderr string, code int, err error, calls *int) reflex.ExecFunc {
+	return func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+		if calls != nil {
+			*calls = *calls + 1
+		}
+		return stdout, stderr, code, err
+	}
+}
+
+func builtinInput(t *testing.T, args map[string]any) reflex.Input {
+	t.Helper()
+	return reflex.Input{
+		ProjectID: "proj-1",
+		SandboxID: "sandbox-1",
+		Workdir:   t.TempDir(),
+		Timeout:   time.Second,
+		Args:      args,
+	}
+}
+
+func mustBuiltin(t *testing.T, name string) Builtin {
+	t.Helper()
+	b, ok := ByName(name)
+	if !ok {
+		t.Fatalf("ByName(%q) = false", name)
+	}
+	return b
+}
+
+// TestBuiltinHTTPProbeCapturesEvidence drives http_probe end to end. It checks
+// the exact curl command shape, that evidence is bound to the input sandbox, and
+// that the reported fact carries a bounded summary rather than the body.
+func TestBuiltinHTTPProbeCapturesEvidence(t *testing.T) {
+	body := "BODY-PREFIX-" + strings.Repeat("x", 140) + "-TAIL-LEAK-CHECK"
+	stdout := "HTTP/1.1 200 OK\r\n" +
+		"Content-Type: text/html\r\n" +
+		"X-Edge: a\r\n" +
+		"Set-Cookie: sid=SECRETCOOKIE\r\n" +
+		"\r\n" + body
+
+	var gotCommand string
+	rt := &reflex.Runtime{
+		DefaultTimeout: time.Second,
+		Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+			gotCommand = command
+			return stdout, "", 0, nil
+		},
+	}
+
+	b := mustBuiltin(t, "http_probe")
+	in := builtinInput(t, map[string]any{
+		"url":     "https://example.com:8443/path?q=1",
+		"headers": map[string]any{"X-Test": "yes"},
+	})
+	out, err := rt.Run(context.Background(), b.Source, in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if !strings.HasPrefix(gotCommand, "curl -sS -D -") {
+		t.Fatalf("command = %q, want prefix %q", gotCommand, "curl -sS -D -")
+	}
+	if !strings.Contains(gotCommand, "--max-redirs 0") {
+		t.Fatalf("command missing --max-redirs 0: %q", gotCommand)
+	}
+	if !strings.Contains(gotCommand, "https://example.com:8443/path?q=1") {
+		t.Fatalf("command missing url: %q", gotCommand)
+	}
+	if !strings.Contains(gotCommand, "-H 'X-Test: yes'") {
+		t.Fatalf("command missing header: %q", gotCommand)
+	}
+
+	if out.Evidence.OutputHash == "" {
+		t.Fatal("evidence output hash is empty")
+	}
+	if out.Evidence.SandboxID != in.SandboxID {
+		t.Fatalf("evidence sandbox = %q, want %q", out.Evidence.SandboxID, in.SandboxID)
+	}
+	if out.Stop {
+		t.Fatal("http_probe must not set Stop")
+	}
+
+	if !strings.Contains(out.Fact, "example.com") {
+		t.Fatalf("fact missing host: %q", out.Fact)
+	}
+	if !strings.Contains(out.Fact, "200") {
+		t.Fatalf("fact missing status: %q", out.Fact)
+	}
+	if !strings.Contains(out.Fact, "headers=3") {
+		t.Fatalf("fact missing header count: %q", out.Fact)
+	}
+	if strings.Contains(out.Fact, "/path") {
+		t.Fatalf("fact leaked the url path: %q", out.Fact)
+	}
+	if strings.Contains(out.Fact, body) {
+		t.Fatalf("fact leaked the full body: %q", out.Fact)
+	}
+	if strings.Contains(out.Fact, "-TAIL-LEAK-CHECK") {
+		t.Fatalf("fact leaked body tail: %q", out.Fact)
+	}
+	if strings.Contains(out.Fact, "SECRETCOOKIE") {
+		t.Fatalf("fact leaked cookie value: %q", out.Fact)
+	}
+}
+
+// TestBuiltinEvidenceCollectOnFailure verifies that a non-zero command exit is
+// still reported as objective evidence: no error, no Stop, and a fact that
+// names the exit code and a stderr excerpt.
+func TestBuiltinEvidenceCollectOnFailure(t *testing.T) {
+	calls := 0
+	rt := &reflex.Runtime{
+		DefaultTimeout: time.Second,
+		Exec:           execFunc("", "bash: id: command not found\nsecond diagnostic line\n", 2, nil, &calls),
+	}
+
+	b := mustBuiltin(t, "evidence_collect")
+	in := builtinInput(t, map[string]any{"command": "id"})
+	out, err := rt.Run(context.Background(), b.Source, in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("execute called %d times, want 1", calls)
+	}
+	if out.Stop {
+		t.Fatal("evidence_collect must not set Stop")
+	}
+	if !strings.Contains(out.Fact, "exit=2") {
+		t.Fatalf("fact missing exit code: %q", out.Fact)
+	}
+	if !strings.Contains(out.Fact, "command not found") {
+		t.Fatalf("fact missing stderr excerpt: %q", out.Fact)
+	}
+	if out.Evidence.Command != "id" || out.Evidence.OutputHash == "" {
+		t.Fatalf("missing evidence: %+v", out.Evidence)
+	}
+}
+
+// TestBuiltinStopOnMarkerRefutes verifies both refutation triggers: the marker
+// is absent from stdout, or the command exits 404-like. Both must set Stop and
+// produce a refuting fact.
+func TestBuiltinStopOnMarkerRefutes(t *testing.T) {
+	cases := []struct {
+		name   string
+		stdout string
+		code   int
+	}{
+		{name: "marker-absent", stdout: "service reachable\nno matching banner\n", code: 0},
+		{name: "exit-404", stdout: "flag{CVE-2026-0001}\n", code: 404},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			rt := &reflex.Runtime{
+				DefaultTimeout: time.Second,
+				Exec:           execFunc(tc.stdout, "", tc.code, nil, &calls),
+			}
+			b := mustBuiltin(t, "stop_on_marker")
+			in := builtinInput(t, map[string]any{
+				"command": "curl -s http://target.test/probe",
+				"marker":  "CVE-2026-0001",
+			})
+			out, err := rt.Run(context.Background(), b.Source, in)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("execute called %d times, want 1", calls)
+			}
+			if !out.Stop {
+				t.Fatalf("want Stop=true, outcome=%+v", out)
+			}
+			if out.Fact == "" {
+				t.Fatal("refuting fact is empty")
+			}
+			if !strings.Contains(out.Fact, "not found") {
+				t.Fatalf("fact does not say not found: %q", out.Fact)
+			}
+			if !strings.Contains(out.Fact, "refuted") {
+				t.Fatalf("fact does not say refuted: %q", out.Fact)
+			}
+			if !strings.Contains(out.Fact, "exit="+itoa(tc.code)) {
+				t.Fatalf("fact missing exit code: %q", out.Fact)
+			}
+		})
+	}
+}
+
+// TestBuiltinRequiresExplicitCommand verifies every script validates its
+// arguments before touching the sandbox boundary. A missing arg is an error and
+// must never execute a command.
+func TestBuiltinRequiresExplicitCommand(t *testing.T) {
+	cases := []struct {
+		name    string
+		builtin string
+		args    map[string]any
+	}{
+		{name: "http-probe-no-url", builtin: "http_probe", args: map[string]any{}},
+		{name: "http-probe-empty-url", builtin: "http_probe", args: map[string]any{"url": "   "}},
+		{name: "http-probe-bad-scheme", builtin: "http_probe", args: map[string]any{"url": "ftp://target.test/x"}},
+		{name: "evidence-collect-no-command", builtin: "evidence_collect", args: map[string]any{}},
+		{name: "evidence-collect-empty-command", builtin: "evidence_collect", args: map[string]any{"command": "  "}},
+		{name: "stop-on-marker-no-command", builtin: "stop_on_marker", args: map[string]any{"marker": "M"}},
+		{name: "stop-on-marker-no-marker", builtin: "stop_on_marker", args: map[string]any{"command": "echo M"}},
+		{name: "stop-on-marker-empty-marker", builtin: "stop_on_marker", args: map[string]any{"command": "echo M", "marker": ""}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			rt := &reflex.Runtime{
+				DefaultTimeout: time.Second,
+				Exec:           execFunc("found\n", "", 0, nil, &calls),
+			}
+			b := mustBuiltin(t, tc.builtin)
+			in := builtinInput(t, tc.args)
+			if _, err := rt.Run(context.Background(), b.Source, in); err == nil {
+				t.Fatal("expected an argument validation error")
+			}
+			if calls != 0 {
+				t.Fatalf("invalid args executed a command %d time(s)", calls)
+			}
+		})
+	}
+}
+
+// TestBuiltinStopOnMarkerFindsMarker verifies the non-refuting branch: a marker
+// present with a normal exit reports the find and does not stop the chain.
+func TestBuiltinStopOnMarkerFindsMarker(t *testing.T) {
+	rt := &reflex.Runtime{
+		DefaultTimeout: time.Second,
+		Exec:           execFunc("banner says CVE-2026-0001 here\n", "", 0, nil, nil),
+	}
+	b := mustBuiltin(t, "stop_on_marker")
+	in := builtinInput(t, map[string]any{
+		"command": "curl -s http://target.test/probe",
+		"marker":  "CVE-2026-0001",
+	})
+	out, err := rt.Run(context.Background(), b.Source, in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.Stop {
+		t.Fatal("found marker must not set Stop")
+	}
+	if !strings.Contains(out.Fact, "found") {
+		t.Fatalf("fact does not say found: %q", out.Fact)
+	}
+}
+
+// TestBuiltincatalogAndSeed verifies the builtin catalog is stable and Seed
+// writes three version-1 active rows idempotently.
+func TestBuiltinCatalogAndSeed(t *testing.T) {
+	all := All()
+	if len(all) != 3 {
+		t.Fatalf("All() returned %d builtins, want 3", len(all))
+	}
+	wantOrder := []string{"http_probe", "evidence_collect", "stop_on_marker"}
+	for i, b := range all {
+		if b.Name != wantOrder[i] {
+			t.Fatalf("All()[%d].Name = %q, want %q", i, b.Name, wantOrder[i])
+		}
+		if b.Version != 1 {
+			t.Fatalf("%s version = %d, want 1", b.Name, b.Version)
+		}
+		if b.Status != "active" {
+			t.Fatalf("%s status = %q, want active", b.Name, b.Status)
+		}
+		if b.Entry != "run" {
+			t.Fatalf("%s entry = %q, want run", b.Name, b.Entry)
+		}
+		if strings.TrimSpace(b.Source) == "" {
+			t.Fatalf("%s source is empty", b.Name)
+		}
+		var schema map[string]any
+		if err := json.Unmarshal([]byte(b.ArgsSchema), &schema); err != nil {
+			t.Fatalf("%s args schema is not JSON: %v", b.Name, err)
+		}
+	}
+	if all[0].Signature != HTTPProbeSignature ||
+		all[1].Signature != EvidenceCollectSignature ||
+		all[2].Signature != StopOnMarkerSignature {
+		t.Fatalf("signatures = %q/%q/%q", all[0].Signature, all[1].Signature, all[2].Signature)
+	}
+	if _, ok := ByName("does_not_exist"); ok {
+		t.Fatal("ByName matched an unknown name")
+	}
+
+	store, err := reflex.OpenStore(filepath.Join(t.TempDir(), "reflex.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := Seed(ctx, store); err != nil {
+			t.Fatalf("Seed pass %d: %v", i, err)
+		}
+	}
+	for _, b := range all {
+		got, err := store.Get(ctx, b.ID)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", b.ID, err)
+		}
+		if got == nil {
+			t.Fatalf("%s missing after Seed", b.Name)
+		}
+		if got.Version != 1 || got.Status != "active" || got.Signature != b.Signature {
+			t.Fatalf("%s row = version %d status %q signature %q", b.Name, got.Version, got.Status, got.Signature)
+		}
+	}
+}
+
+// itoa avoids importing strconv just for test messages.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

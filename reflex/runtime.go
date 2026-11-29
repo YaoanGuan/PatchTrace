@@ -307,7 +307,28 @@ func installPrimitives(ctx context.Context, vm *goja.Runtime, r *Runtime, st *ru
 	vm.Set("finish", func(call goja.FunctionCall) goja.Value {
 		// Reuse the stream budget so a reflex cannot return a multi-megabyte
 		// fact into graph/prompt state.
-		out.Fact, _ = capText(fmt.Sprint(call.Argument(0)), maxOutput)
+		arg := call.Argument(0)
+
+		// Additive structured form: finish({fact: "...", stop: true}) reports a
+		// fact and asks the runner to end the current chain in one call. stop()
+		// alone cannot carry a fact, and the plain finish(fact) form cannot set
+		// Stop; a reflex that must both refute and explain itself needs this.
+		// Only an object that carries both keys opts in, so finish() with any
+		// other value keeps the original string-coercion behaviour.
+		if obj, ok := arg.(*goja.Object); ok {
+			factVal := obj.Get("fact")
+			stopVal := obj.Get("stop")
+			if factVal != nil && stopVal != nil &&
+				!goja.IsUndefined(factVal) && !goja.IsNull(factVal) {
+				out.Fact, _ = capText(fmt.Sprint(factVal), maxOutput)
+				out.Stop = stopVal.ToBoolean()
+				st.markIntentional(nil)
+				vm.Interrupt(interruptSentinel{})
+				return goja.Undefined()
+			}
+		}
+
+		out.Fact, _ = capText(fmt.Sprint(arg), maxOutput)
 		st.markIntentional(nil)
 		vm.Interrupt(interruptSentinel{})
 		return goja.Undefined()
