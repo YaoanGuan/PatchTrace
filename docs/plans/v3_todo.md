@@ -39,7 +39,7 @@ go test ./dispatch/ -run TestReflex -v
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收 |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
-| T10 | C2 | 命令护栏 | R9/R17 | G4 | 未开始 |
+| T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线待 T14/T15） |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 未开始 |
 | T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 未开始 |
 | T13 | C2 | 旁路优化器 | R12 | G5 | 未开始 |
@@ -186,13 +186,14 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T10 命令护栏
 
-- [ ] `TestGuardrailFailsClosed`、`TestForbiddenCommandNeverExecuted`、`TestUnknownDefaultsApproval`、`TestOverrideIsAudited`、`TestGuardrailThresholds`、`TestGuardrailRemoteTimeoutFallsClosed`、`TestGuardrailSafeAtPointNine`
-- [ ] 验红
-- [ ] `safety/guardrail.go` + dispatch 注入
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestGuardrailFailsClosed`、`TestForbiddenCommandNeverExecuted`、`TestUnknownDefaultsApproval`、`TestOverrideIsAudited`、`TestGuardrailThresholds`、`TestGuardrailRemoteTimeoutFallsClosed`、`TestGuardrailSafeAtPointNine`
+- [x] 验红
+- [x] `safety/guardrail.go` + dispatch 注入
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+说明：`Config.Guardrail/Auditor` 的生产赋值（main.go）不在本 Task 文件范围，待 T14/T15 接线；nil 时行为与今天一致。
+证据：`go test ./safety/ ./reflex/... ./dispatch/ -race -count=1` → 全 PASS；提交 `3184eed`；review Approved（无 Critical/Important，6 项 Minor 已记录）。
 
 ### T11 POC 分级
 
