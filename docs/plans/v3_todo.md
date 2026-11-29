@@ -38,7 +38,7 @@ go test ./dispatch/ -run TestReflex -v
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 已验收 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收 |
-| T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 未开始 |
+| T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 未开始 |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 未开始 |
 | T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 未开始 |
@@ -176,13 +176,13 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T9 回放 + 入库
 
-- [ ] `TestReplayMismatchRejected`、`TestPromoteIncrementsVersion`、`TestQuarantineStopsMatching`、`TestConfidenceUpdatesOnHit`、`TestRetireKeepsHistory`
-- [ ] 验红
-- [ ] `reflex/debug.go`、`reflex/store.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestReplayMismatchRejected`、`TestPromoteIncrementsVersion`、`TestQuarantineStopsMatching`、`TestConfidenceUpdatesOnHit`、`TestRetireKeepsHistory`
+- [x] 验红
+- [x] `reflex/debug.go`、`reflex/store.go`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./reflex/... -race -count=1` → ok（reflex 1.684s、builtin 1.182s）；`go test ./dispatch/ -race -count=1` → ok 3.210s；提交 `3e35bea` + `cfcae76`；review 1 Critical（Replay 空 SandboxID 被 `evidence.Capture` 拒绝，所有 execute reflex 恒 mismatch）+ 3 Important 已修，复审 All findings addressed。
 
 ### T10 命令护栏
 
