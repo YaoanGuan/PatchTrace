@@ -37,7 +37,7 @@ go test ./dispatch/ -run TestReflex -v
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 已验收 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 已验收 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
-| T8 | C1 | reflex 生成管线 | R6 | G3 | 未开始 |
+| T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收 |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 未开始 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 未开始 |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 未开始 |
@@ -166,13 +166,13 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T8 生成管线
 
-- [ ] `TestGenerateRequiresThreshold`、`TestGenerateRunsFiveClaims`、`TestGenerateEmitsRunEntry`、`TestGenerateRejectsForbiddenSource`、`TestGenerateDeduplicatesCandidates`、`TestGenerateCountsTokens`
-- [ ] 验红
-- [ ] `reflex/generate.go`、`prompts/reflex/generate.md`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestGenerateRequiresThreshold`、`TestGenerateRunsFiveClaims`、`TestGenerateEmitsRunEntry`、`TestGenerateRejectsForbiddenSource`、`TestGenerateDeduplicatesCandidates`、`TestGenerateCountsTokens`
+- [x] 验红
+- [x] `reflex/generate.go`、`prompts/reflex/generate.md`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+证据：`go test ./reflex/... -race -count=1` → `ok AIxVuln/reflex`、`ok AIxVuln/reflex/builtin`；`go test ./prompts/ -count=1` → ok；提交 `54fd64a` + `407cdd5`；task review Approved，2 Important（去重确定性测试假件按原子计数而非槽位、阈值门未测）已修，复审 All findings addressed。
 
 ### T9 回放 + 入库
 
