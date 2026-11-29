@@ -45,7 +45,7 @@ go test ./dispatch/ -run TestReflex -v
 | T13 | C2 | 旁路优化器 | R12 | G5 | 未开始 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 未开始 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 未开始 |
-| T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 未开始 |
+| T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 48h 最小已验收（完整待 C2） |
 
 > Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
 
@@ -62,7 +62,7 @@ go test ./dispatch/ -run TestReflex -v
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 已验收 |
 | 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 已验收 |
 | 7 | T7 | `go test ./reflex/builtin/ -v` | 已验收 |
-| 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 未开始 |
+| 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 已验收 |
 
 48h 不做：T8、T9、T10–T15、T0。演示完成只过 `G-demo`，不代表 G0–G5。
 
@@ -248,15 +248,16 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T16 兼容 + 灰度收口
 
-- [ ] flag 矩阵：全关 / 只开 decision / 只开 reflex / 全开
-- [ ] `TestKillSwitchImmediateFallback`
-- [ ] `TestNativeUnchanged`
-- [ ] `CGO_ENABLED=0 go build ./...` exit 0
-- [ ] `go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race` 全 `ok`
-- [ ] 红线检查：无 `import "AIxVuln/Web"`；工厂下标未动；无新存储引擎；prompt 无流程分支
-- [ ] （待用户要求）提交
+- [x] flag 矩阵：全关 / 只开 decision / 只开 reflex / 全开（48h 最小范围）
+- [x] `TestKillSwitchImmediateFallback`
+- [x] `TestNativeUnchanged`
+- [x] `CGO_ENABLED=0 go build ./...` exit 0
+- [x] `go test ./graph/ ./graphserver/ ./dispatch/... ./decision/ ./evidence/ ./reflex/... -race` 全 `ok`（`./eval/ ./safety/ ./fingerprint/ ./reflexopt/` 尚未存在，待 C2 收口）
+- [x] 红线检查：v3 包无 `import "AIxVuln/Web"`；工厂下标未动；无新存储引擎；prompt 无流程分支
+- [x] 提交（本地 feature 分支）
 
-证据：_待填_
+说明：完整 T16 还含 `misc/ConfigDB.go`、`eval/patcheval.go` 与 C2 包，待 T10–T14 后收口。
+证据：`CGO_ENABLED=0 go build ./...` → exit 0；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race -count=1` → 全 `ok`（decision 3.667s、evidence 1.756s、reflex 1.722s、builtin 1.171s、dispatch 3.854s）；提交 `f8d98ed`；review Approved（无 Critical/Important，6 项 Minor 已记录）。
 
 ## 6. 证据模板
 
