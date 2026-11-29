@@ -5,6 +5,7 @@ package dispatch
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -66,6 +67,23 @@ type Config struct {
 	// keeps every explore decision on the LLM path; when set, a matching active
 	// reflex may satisfy an explore decision without a worker or a model call.
 	Reflex *ReflexRunner
+
+	// Logf receives the scheduler's structured single-line decision and reflex
+	// logs. A nil value (the default) falls back to the standard library
+	// log.Printf. Logging is observational only: it never changes control flow
+	// and never consumes an error.
+	Logf func(format string, args ...any)
+}
+
+// logf emits one structured log line through Config.Logf, or through the
+// standard library logger when Logf is nil. Callers pass key=value pairs in
+// format; the helper deliberately does not inspect or rewrite the message.
+func (c Config) logf(format string, args ...any) {
+	if c.Logf != nil {
+		c.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // rawConfig mirrors dispatch.yaml. Pointer fields distinguish "key absent"

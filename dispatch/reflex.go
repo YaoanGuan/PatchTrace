@@ -211,7 +211,7 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			Parity: parity,
 		})
 		if parity != "" {
-			e.quarantineReflex(ctx, runner, matched.ID)
+			e.quarantineReflex(ctx, runner, matched, dec, p, "parity")
 		}
 		// Never fall back after an apply attempt: a partially written fact must
 		// not be duplicated by the LLM path.
@@ -233,11 +233,15 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			misc.Warn("dispatch", fmt.Sprintf("executor: record reflex %s run: %v", matched.ID, err), nil)
 		}
 	}
+	e.cfg.logf("dispatch: reflex outcome=hit reflex_id=%s version=%d signature=%s intent_id=%s project_id=%s tokens_saved=%d",
+		matched.ID, matched.Version, matched.Signature, dec.IntentID, projectID, out.TokensUsed)
 	return true
 }
 
 func (e *Executor) recordReflexFailure(ctx context.Context, runner *ReflexRunner, matched *reflex.Reflex, dec Decision, p graph.Project, run reflex.Run) {
 	run.Success = false
+	e.cfg.logf("dispatch: reflex outcome=fail reflex_id=%s version=%d signature=%s intent_id=%s project_id=%s error=%q",
+		matched.ID, matched.Version, matched.Signature, dec.IntentID, decisionProjectID(dec, p), run.Error)
 	e.recordReflexRun(ctx, runner, matched, dec, p, run)
 
 	store := runner.statsStore()
@@ -250,7 +254,7 @@ func (e *Executor) recordReflexFailure(ctx context.Context, runner *ReflexRunner
 		return
 	}
 	if count >= reflexQuarantineThreshold {
-		e.quarantineReflex(ctx, runner, matched.ID)
+		e.quarantineReflex(ctx, runner, matched, dec, p, "consecutive_failures")
 	}
 }
 
@@ -267,14 +271,14 @@ func (e *Executor) recordReflexRun(ctx context.Context, runner *ReflexRunner, ma
 	}
 }
 
-func (e *Executor) quarantineReflex(ctx context.Context, runner *ReflexRunner, reflexID string) {
-	store := runner.statsStore()
-	if store == nil {
-		return
+func (e *Executor) quarantineReflex(ctx context.Context, runner *ReflexRunner, matched *reflex.Reflex, dec Decision, p graph.Project, reason string) {
+	if store := runner.statsStore(); store != nil {
+		if err := store.Quarantine(ctx, matched.ID, reason); err != nil {
+			misc.Warn("dispatch", fmt.Sprintf("executor: quarantine reflex %s: %v", matched.ID, err), nil)
+		}
 	}
-	if err := store.Quarantine(ctx, reflexID); err != nil {
-		misc.Warn("dispatch", fmt.Sprintf("executor: quarantine reflex %s: %v", reflexID, err), nil)
-	}
+	e.cfg.logf("dispatch: reflex outcome=quarantine reflex_id=%s version=%d signature=%s intent_id=%s project_id=%s status_reason=%s",
+		matched.ID, matched.Version, matched.Signature, dec.IntentID, decisionProjectID(dec, p), reason)
 }
 
 // reflexWorkerName is the graph worker identity for one reflex attempt.

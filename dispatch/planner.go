@@ -179,6 +179,13 @@ func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, claim d
 	if err != nil {
 		// JEV unavailable: the original rules still apply to ordinary work,
 		// but a high-risk intent must never be auto-allowed.
+		fallback := decision.VerdictAllow
+		if highRisk {
+			fallback = decision.VerdictReview
+		}
+		d.cfg.logf("dispatch: plan decision task_type=%s claim_id=%s signature=%s model=%s threshold=%v decision=%s error=%q",
+			claim.TaskType, claim.ID, claim.Signature, result.Model,
+			allowThreshold(d.cfg.Policy), fallback, err.Error())
 		return !highRisk
 	}
 
@@ -189,6 +196,9 @@ func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, claim d
 		// invoked with trigger intent_deferred.
 		verdict = decision.VerdictReview
 	}
+	d.cfg.logf("dispatch: plan decision task_type=%s claim_id=%s signature=%s model=%s threshold=%v decision=%s confidence=%.3f",
+		claim.TaskType, claim.ID, claim.Signature, result.Model,
+		allowThreshold(d.cfg.Policy), verdict, result.Confidence)
 
 	if d.cfg.ClaimStore != nil {
 		meta := decision.Meta{
