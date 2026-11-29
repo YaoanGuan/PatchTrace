@@ -78,7 +78,12 @@ func Replay(ctx context.Context, rt *Runtime, src string, claims []decision.Reco
 	}
 
 	for _, claim := range claims {
-		args := claim.Claim.Features
+		// Args is the recorded invocation input (url/command/marker); Features is
+		// the structural fallback for older rows that predate Args (I2).
+		args := claim.Claim.Args
+		if args == nil {
+			args = claim.Claim.Features
+		}
 		if args == nil {
 			args = map[string]any{}
 		}

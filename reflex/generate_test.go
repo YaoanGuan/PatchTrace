@@ -314,7 +314,9 @@ func TestGenerateDeduplicatesCandidates(t *testing.T) {
 
 	run := func(label string, delaySlot0 time.Duration) *Candidate {
 		t.Helper()
-		g := &Generator{Threshold: 5, Complete: completeForSlot(responses, delaySlot0)}
+		// Threshold counts unique eligible claim IDs (I7): the four distinct
+		// claim-1..4 pass; the appended duplicate does not add support.
+		g := &Generator{Threshold: 4, Complete: completeForSlot(responses, delaySlot0)}
 		cand, err := g.MaybeGenerate(context.Background(), "sig.dedupe", claims)
 		if err != nil {
 			t.Fatalf("%s: MaybeGenerate: %v", label, err)

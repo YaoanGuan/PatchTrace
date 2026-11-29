@@ -92,7 +92,10 @@ func (g *Generator) MaybeGenerate(ctx context.Context, sig string, claims []deci
 	}
 
 	eligible := eligibleRecords(claims)
-	if len(eligible) < g.Threshold {
+	// Threshold counts unique claim IDs, not history rows: a claim re-judged
+	// several times is still one confirmed example (I7).
+	unique := eligibleClaimIDs(eligible)
+	if len(unique) < g.Threshold {
 		return nil, nil
 	}
 	if g.Complete == nil {
@@ -229,6 +232,8 @@ func eligibleClaimIDs(records []decision.Record) []string {
 // exampleFor builds the de-identified {{EXAMPLE}} block from the first eligible
 // claim. Options are deliberately excluded: they can carry target values,
 // whereas Content is free text (redacted here) and Features are structural.
+// Args shows the invocation shape the generated program will receive; it is
+// redacted before inclusion (I2).
 func exampleFor(record decision.Record) string {
 	content, _ := evidence.Redact(record.Claim.Content)
 	features := []byte("{}")
@@ -237,7 +242,15 @@ func exampleFor(record decision.Record) string {
 			features = data
 		}
 	}
-	example := "content: " + content + "\nfeatures: " + string(features)
+	args := []byte("{}")
+	if len(record.Claim.Args) > 0 {
+		if data, err := json.Marshal(record.Claim.Args); err == nil {
+			if redacted, _ := evidence.Redact(string(data)); redacted != "" {
+				args = []byte(redacted)
+			}
+		}
+	}
+	example := "content: " + content + "\nfeatures: " + string(features) + "\nargs: " + string(args)
 	return truncateRunes(example, generateExampleRunes)
 }
 

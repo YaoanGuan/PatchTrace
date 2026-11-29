@@ -19,7 +19,7 @@
 ## 程序约定
 
 - 必须声明顶层入口函数，签名逐字为 `function run(a, read, step, occurrence)`。
-- `a` 是本次任务参数，由 `args_schema` 描述。程序内部只通过 `a` 取值，禁止把具体目标地址、域名、URL、IP、端口、凭据、文件路径等写死到源码中。
+- `a` 是本次任务参数，由 `args_schema` 描述。程序内部只通过 `a` 取值，禁止把具体目标地址、域名、URL、IP、端口、凭据、文件路径等写死到源码中。历史示例中的 `args:` 块展示 `a` 的实际形态，可能包含 `url`、`command`、`marker`、`intent_class` 等键；程序只能读取这些键，不得把其中的具体值复制进源码或 `args_schema`。
 - 程序在 `run` 内最多执行必要的 `execute({name: "bash", arguments: {...}})` 调用。`execute` 是唯一可用的工具边界，会先经过 binding 判定再落到沙箱。
 - 程序必须且只能以以下三种方式之一结束：
   1. 调用 `finish(...)` 报告事实；
