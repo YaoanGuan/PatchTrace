@@ -461,7 +461,10 @@ func (s *Store) Promote(ctx context.Context, c Candidate, parity Parity) (Reflex
 		return Reflex{}, fmt.Errorf("%w: candidate name, signature and source are required", ErrInvalid)
 	}
 	if err := StaticCheck(source); err != nil {
-		return Reflex{}, err
+		// StaticCheck distinguishes a forbidden construct (ErrForbidden) from a
+		// malformed program (ErrInvalid). A rejected candidate is invalid either
+		// way, so wrap both sentinels for callers that classify promote errors.
+		return Reflex{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if !strings.Contains(source, "function run(") {
 		return Reflex{}, fmt.Errorf("%w: candidate %q is missing the function run entry", ErrInvalid, name)

@@ -321,8 +321,12 @@ func TestPromoteIncrementsVersion(t *testing.T) {
 		}
 		badSource := cand
 		badSource.Source = `function run(a) { eval("1"); }`
-		if _, err := store.Promote(ctx, badSource, Parity{Matched: 1}); err == nil {
-			t.Fatal("Promote accepted a statically forbidden source")
+		_, err := store.Promote(ctx, badSource, Parity{Matched: 1})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("forbidden source error = %v, want ErrInvalid", err)
+		}
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("forbidden source error = %v, want ErrForbidden preserved", err)
 		}
 	})
 }

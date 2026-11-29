@@ -137,9 +137,9 @@ func (r *Runtime) Run(ctx context.Context, src string, in Input) (Outcome, error
 }
 
 // run is the shared execution path. It skips the project/sandbox/workdir
-// preconditions so replay can evaluate a recorded claim against a Runtime whose
-// Exec is already bound to the real sandbox (Input carries only the claim's
-// ProjectID). Public callers must go through Run.
+// preconditions so replay can evaluate a recorded claim: replay supplies its own
+// fixed sandbox identity and the claim's ProjectID may be blank. The caller's
+// Exec remains the real sandbox binding. Public callers must go through Run.
 func (r *Runtime) run(ctx context.Context, src string, in Input) (Outcome, error) {
 	var out Outcome
 	if ctx == nil {
