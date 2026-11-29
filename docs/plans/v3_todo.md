@@ -36,7 +36,7 @@ go test ./dispatch/ -run TestReflex -v
 | T3 | C1 | 证据信封 | R3 | G2 | 已验收 |
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 已验收 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 已验收 |
-| T7 | C1 | 内置 3 条 reflex | R8 | G3 | 未开始 |
+| T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
 | T8 | C1 | reflex 生成管线 | R6 | G3 | 未开始 |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 未开始 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 未开始 |
@@ -61,7 +61,7 @@ go test ./dispatch/ -run TestReflex -v
 | 4 | T3 | `go test ./evidence/ -v` | 已验收 |
 | 5 | T5 | `go test ./reflex/ -run TestRuntime -v` | 已验收 |
 | 6 | T6 | `go test ./dispatch/ -run TestReflex -v` | 已验收 |
-| 7 | T7 | `go test ./reflex/builtin/ -v` | 未开始 |
+| 7 | T7 | `go test ./reflex/builtin/ -v` | 已验收 |
 | 8 | T16 最小 | `CGO_ENABLED=0 go build ./...`；`go test ./decision/ ./evidence/ ./reflex/... ./dispatch/ -race` | 未开始 |
 
 48h 不做：T8、T9、T10–T15、T0。演示完成只过 `G-demo`，不代表 G0–G5。
@@ -155,14 +155,14 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T7 内置 reflex（3 条）
 
-- [ ] `TestBuiltinHTTPProbeCapturesEvidence`、`TestBuiltinEvidenceCollectOnFailure`、`TestBuiltinStopOnMarkerRefutes`、`TestBuiltinRequiresExplicitCommand`
-- [ ] 验红
-- [ ] `http_probe.js` / `evidence_collect.js` / `stop_on_marker.js` / `embed.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestBuiltinHTTPProbeCapturesEvidence`、`TestBuiltinEvidenceCollectOnFailure`、`TestBuiltinStopOnMarkerRefutes`、`TestBuiltinRequiresExplicitCommand`
+- [x] 验红
+- [x] `http_probe.js` / `evidence_collect.js` / `stop_on_marker.js` / `embed.go`
+- [x] 验绿
+- [x] 提交（本地 feature 分支）
 
 说明：第 4 条 `fingerprint_lookup` 在 T12，不在 48h。
-证据：_待填_
+证据：`go test ./reflex/builtin/ -race -count=1` → `ok AIxVuln/reflex/builtin 1.306s`；`go test ./reflex/ -race -count=1` → ok；提交 `9308819` + `ddcb5bb`；review 1 Critical（`http_probe` URL 未引号，shell 注入/命令错乱）+ 1 Important（`stop_on_marker` 用进程退出码当 HTTP 状态、且标记存在时仍写 "not found"）已修，复审 All findings addressed。
 
 ### T8 生成管线
 
