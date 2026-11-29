@@ -2,17 +2,21 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"AIxVuln/decision"
 	"AIxVuln/dispatch/worker"
+	"AIxVuln/fingerprint"
 	"AIxVuln/graph"
 	"AIxVuln/graphserver"
 	"AIxVuln/misc"
 	"AIxVuln/reflex"
+	"AIxVuln/safety"
 )
 
 const (
@@ -50,6 +54,18 @@ type ReflexRunner struct {
 	// intent at call time. It exists because Apply needs both ids, which are
 	// only known after matching; Apply is used directly when this is nil.
 	ApplyBinder ReflexApplyBinder
+
+	// LookupBuiltin resolves a seeded builtin by name; nil disables builtins.
+	// The composition root binds it to reflex.Store.Get("builtin:"+name).
+	LookupBuiltin func(ctx context.Context, name string) (*reflex.Reflex, error)
+	// SelectBuiltin chooses a builtin for this intent and derived args. It is
+	// tried before the learned-reflex matcher so a seeded builtin is reachable
+	// even when no learned reflex matches. nil disables builtin selection.
+	SelectBuiltin func(intent openIntent, args map[string]any) (name string, ok bool)
+	// Router is the optional fingerprint router. It is set by the composition
+	// root when fingerprint_router is enabled so reflex-produced evidence can be
+	// routed by the same table as the LLM path.
+	Router *fingerprint.KeywordRouter
 }
 
 // ReflexApplyBinder binds the held reflex worker and intent ids an ApplyFunc
@@ -103,19 +119,52 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		return false
 	}
 	signature := reflexSignature(dec.stats, intent)
-	if runner.Matcher == nil || runner.Runtime == nil || runner.SandboxID == nil {
+	if runner.Runtime == nil || runner.SandboxID == nil {
 		misc.Warn("dispatch", "executor: reflex runner is incomplete; falling back to explore", nil)
 		return false
 	}
 
-	matched, err := runner.Matcher.Match(ctx, projectID, signature)
-	if err != nil {
-		// A matcher failure is a miss: never a failure of the project.
-		misc.Warn("dispatch", fmt.Sprintf("executor: reflex match for project %s: %v", projectID, err), nil)
-		return false
+	args := reflexArgs(intent)
+
+	// A seeded builtin is tried first. Selection is deterministic and never
+	// fabricates: it only names a builtin on an explicit directive or an
+	// unambiguous keyword + single-URL intent.
+	var matched *reflex.Reflex
+	if runner.SelectBuiltin != nil {
+		if name, ok := runner.SelectBuiltin(intent, args); ok {
+			switch {
+			case runner.LookupBuiltin == nil:
+				misc.Warn("dispatch", fmt.Sprintf("executor: builtin %q selected but no lookup is wired", name), nil)
+			default:
+				builtinReflex, lookupErr := runner.LookupBuiltin(ctx, name)
+				if lookupErr != nil {
+					// A lookup error is a miss, not a reflex failure; fall through
+					// to the learned matcher.
+					misc.Warn("dispatch", fmt.Sprintf("executor: builtin %q lookup for project %s: %v", name, projectID, lookupErr), nil)
+				} else if builtinReflex != nil {
+					matched = builtinReflex
+					e.cfg.logf("dispatch: reflex outcome=builtin_select name=%s signature=%s intent_id=%s project_id=%s",
+						name, matched.Signature, dec.IntentID, projectID)
+				}
+			}
+		}
 	}
+
 	if matched == nil {
-		return false
+		if runner.Matcher == nil {
+			misc.Warn("dispatch", "executor: reflex runner is incomplete; falling back to explore", nil)
+			return false
+		}
+		var err error
+		matched, err = runner.Matcher.Match(ctx, projectID, signature)
+		if err != nil {
+			// A matcher failure is a miss: never a failure of the project.
+			misc.Warn("dispatch", fmt.Sprintf("executor: reflex match for project %s: %v", projectID, err), nil)
+			return false
+		}
+		if matched == nil {
+			return false
+		}
 	}
 	workerName := reflexWorkerName(matched.ID)
 	apply := runner.boundApply(workerName, matched.ID, dec.IntentID)
@@ -154,11 +203,26 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 	// concurrent reflex invocation sharing the runner.
 	rt := *runner.Runtime
 	rt.Bind = e.bindingJudge(projectID, intent, signature)
+	// The runtime converts a guard rejection into a JavaScript TypeError, which
+	// erases the error chain. Capture the original error so an approval-gated
+	// command can be distinguished from a genuine reflex failure.
+	var guardErr error
+	if rt.Guard != nil {
+		guard := rt.Guard
+		rt.Guard = func(ctx context.Context, projectID, command string) error {
+			err := guard(ctx, projectID, command)
+			if err != nil {
+				guardErr = err
+			}
+			return err
+		}
+	}
 	out, runErr := rt.Run(ctx, matched.Source, reflex.Input{
 		ProjectID: projectID,
 		SandboxID: sandboxID,
 		Workdir:   workdir,
 		Timeout:   e.cfg.ExploreTimeout,
+		Args:      args,
 	})
 	// Defer wins over a simultaneous error: the binding judge's error path
 	// interrupts the VM but still marks the run as deferred, which is not a
@@ -171,6 +235,14 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		return false
 	}
 	if runErr != nil {
+		if errors.Is(guardErr, safety.ErrNeedsApproval) {
+			// A command that needs human approval is not a reflex failure: record
+			// it distinctly, release the claim, and let the LLM path handle it
+			// (which routes the action through the normal approval flow).
+			e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "approval"})
+			e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
+			return false
+		}
 		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: runErr.Error()})
 		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		return false
@@ -217,6 +289,10 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		// not be duplicated by the LLM path.
 		return true
 	}
+
+	// A reflex hit skips the LLM explore cycle entirely. Record an estimate of
+	// the prompt that cycle would have cost so the saving is observable.
+	out.TokensUsed = estimateAvoidedTokens(intent)
 
 	if store := runner.statsStore(); store != nil {
 		if err := store.MarkHit(ctx, matched.ID); err != nil {
@@ -314,8 +390,22 @@ func (e *Executor) bindingJudge(projectID string, intent openIntent, signature s
 				"intent_class": intent.Type,
 				"tool":         call.Name,
 			},
+			// Args is a local-only audit copy of the tool arguments; JEV sees
+			// only the structural Features.
+			Args: copyArgs(call.Arguments),
 		}
-		return e.judgeVerdict(ctx, claim), nil
+		if e.cfg.Decider == nil {
+			return decision.VerdictReview, nil
+		}
+		result, err := e.cfg.Decider.Judge(ctx, claim)
+		if err != nil {
+			// Fail closed: an unavailable judge routes the action to review.
+			e.recordClaimAudit(ctx, claim, result, decision.VerdictReview, "binding")
+			return decision.VerdictReview, nil
+		}
+		verdict := e.cfg.Policy.Decide(result)
+		e.recordClaimAudit(ctx, claim, result, verdict, "binding")
+		return verdict, nil
 	}
 }
 
@@ -341,22 +431,51 @@ func (e *Executor) completionJudge(projectID string, intent openIntent, signatur
 		}
 		result, err := e.cfg.Decider.Judge(ctx, claim)
 		if err != nil {
+			// Fail closed: record the failed judgement, then surface the error so
+			// the executor treats the run as a rejection.
+			e.recordClaimAudit(ctx, claim, result, decision.VerdictReview, "rejected")
 			return false, fmt.Errorf("completion judge: %w", err)
 		}
-		return result.Bool && e.cfg.Policy.Decide(result) == decision.VerdictAllow, nil
+		verdict := e.cfg.Policy.Decide(result)
+		accepted := result.Bool && verdict == decision.VerdictAllow
+		outcome := "rejected"
+		if accepted {
+			outcome = "done"
+		}
+		e.recordClaimAudit(ctx, claim, result, verdict, outcome)
+		return accepted, nil
 	}
 }
 
-func (e *Executor) judgeVerdict(ctx context.Context, claim decision.Claim) decision.Verdict {
-	if e.cfg.Decider == nil {
-		return decision.VerdictReview
+// recordClaimAudit persists one binding/completion judgement for audit. It is
+// best-effort: a storage failure is logged and never blocks the reflex path.
+func (e *Executor) recordClaimAudit(ctx context.Context, claim decision.Claim, result decision.Result, verdict decision.Verdict, outcome string) {
+	if e.cfg.ClaimStore == nil {
+		return
 	}
-	result, err := e.cfg.Decider.Judge(ctx, claim)
-	if err != nil {
-		// Fail closed: an unavailable judge routes the action to review.
-		return decision.VerdictReview
+	meta := decision.Meta{
+		LatencyMS: result.LatencyMS,
+		Outcome:   outcome,
+		Model:     result.Model,
+		Threshold: allowThreshold(e.cfg.Policy),
+		Decision:  string(verdict),
 	}
-	return e.cfg.Policy.Decide(result)
+	if err := e.cfg.ClaimStore.Save(ctx, claim, result, meta); err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("reflex claim audit for project %s: %v", claim.ProjectID, err), nil)
+	}
+}
+
+// copyArgs returns a shallow copy of tool arguments so a claim audit row cannot
+// be mutated after the judgement that produced it.
+func copyArgs(args map[string]any) map[string]any {
+	if args == nil {
+		return nil
+	}
+	out := make(map[string]any, len(args))
+	for key, value := range args {
+		out[key] = value
+	}
+	return out
 }
 
 // reflexSignature is the structural short-circuit key. It must match the
@@ -437,4 +556,183 @@ func NewReflexApply(client graphserver.Client) ReflexApplyBinder {
 			return nil
 		}
 	}
+}
+
+// estimateAvoidedTokens approximates the LLM explore prompt a reflex hit
+// avoided. It is a monotone estimate of the intent-derived portion of that
+// prompt, not an exact count: one token per four bytes plus a fixed instruction
+// allowance, floored at 1 so a hit never records a zero saving.
+func estimateAvoidedTokens(intent openIntent) int64 {
+	bytes := len(intent.Content) + len(intent.Type) + 256
+	tokens := int64(bytes / 4)
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
+}
+
+// --- derived reflex args and builtin selection ------------------------------
+
+var (
+	// reflexURLRe matches one absolute http(s) URL. Trailing punctuation in
+	// prose is trimmed by trimReflexURL, not by the pattern.
+	reflexURLRe = regexp.MustCompile(`https?://\S+`)
+	// reflexCommandRe matches a single backtick-fenced command.
+	reflexCommandRe = regexp.MustCompile("`([^`]+)`")
+	// reflexMarkerRe matches "marker: token" or "marker=token".
+	reflexMarkerRe = regexp.MustCompile(`(?i)marker\s*[:=]\s*(\S+)`)
+	// reflexDirectiveRe matches an explicit [builtin:NAME] / [reflex:NAME]
+	// directive at the start of the content.
+	reflexDirectiveRe = regexp.MustCompile(`^\s*\[(?:builtin|reflex):([A-Za-z0-9_]+)\]`)
+)
+
+// builtinNames is the closed set of seeded builtins a directive may name.
+var builtinNames = map[string]struct{}{
+	"http_probe":         {},
+	"evidence_collect":   {},
+	"stop_on_marker":     {},
+	"fingerprint_lookup": {},
+}
+
+// reflexArgs derives the local invocation args for a reflex from the intent.
+// It is the single source of truth shared by the planner claim, the executor,
+// and replay, so the shape a generated candidate sees is the shape it receives
+// at run time. It never invents keys: only values actually present are added.
+func reflexArgs(intent openIntent) map[string]any {
+	args := map[string]any{"intent_class": intent.Type}
+	content := intent.Content
+
+	if _, directiveArgs, ok := parseReflexDirective(content); ok {
+		for key, value := range directiveArgs {
+			args[key] = value
+		}
+	}
+	if urls := reflexURLRe.FindAllString(content, -1); len(urls) == 1 {
+		if _, exists := args["url"]; !exists {
+			args["url"] = trimReflexURL(urls[0])
+		}
+	}
+	if commands := reflexCommandRe.FindAllStringSubmatch(content, -1); len(commands) == 1 {
+		if _, exists := args["command"]; !exists {
+			args["command"] = strings.TrimSpace(commands[0][1])
+		}
+	}
+	if markers := reflexMarkerRe.FindAllStringSubmatch(content, -1); len(markers) == 1 {
+		if _, exists := args["marker"]; !exists {
+			args["marker"] = strings.Trim(markers[0][1], `"'`)
+		}
+	}
+	return args
+}
+
+// trimReflexURL strips trailing punctuation that prose commonly glues to a URL.
+func trimReflexURL(url string) string {
+	return strings.TrimRight(url, ".,;:!?)]}>\"'")
+}
+
+// parseReflexDirective finds an explicit [builtin:NAME] / [reflex:NAME]
+// directive and its optional JSON argument object. The object may follow on the
+// same line or the next non-empty line. A malformed object is ignored so the
+// selector can still fall through to no selection.
+func parseReflexDirective(content string) (name string, args map[string]any, ok bool) {
+	match := reflexDirectiveRe.FindStringSubmatchIndex(content)
+	if match == nil {
+		return "", nil, false
+	}
+	name = strings.ToLower(content[match[2]:match[3]])
+	if _, known := builtinNames[name]; !known {
+		return "", nil, false
+	}
+	rest := content[match[1]:]
+	args = map[string]any{}
+	if obj := firstJSONObject(rest); obj != "" {
+		if err := json.Unmarshal([]byte(obj), &args); err != nil {
+			args = map[string]any{}
+		}
+	}
+	return name, args, true
+}
+
+// firstJSONObject returns the first balanced brace-delimited object in s, or ""
+// when none begins after optional whitespace. It scans for the matching close so
+// trailing prose after the object is ignored.
+func firstJSONObject(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "{") {
+		// Allow one or more blank lines before a next-line object.
+		if i := strings.IndexByte(s, '{'); i >= 0 {
+			// Only accept when everything before the brace is whitespace/newlines.
+			if strings.TrimSpace(s[:i]) != "" {
+				return ""
+			}
+			s = s[i:]
+		} else {
+			return ""
+		}
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return ""
+}
+
+// fingerprintKeywords and probeKeywords are the deterministic keyword sets for
+// defaultBuiltinSelector. Matching is case-insensitive on the raw content.
+var fingerprintKeywords = []string{"fingerprint", "指纹", "version", "版本", "banner", "server"}
+
+var probeKeywords = []string{"probe", "探测", "status", "状态码", "header", "响应头", "reachable", "可达"}
+
+// defaultBuiltinSelector chooses a seeded builtin for an intent. The rules are
+// deterministic and conservative: an explicit directive wins, then a single URL
+// paired with fingerprint or probe keywords. Anything else selects nothing.
+func defaultBuiltinSelector(intent openIntent, _ map[string]any) (string, bool) {
+	if name, _, ok := parseReflexDirective(intent.Content); ok {
+		return name, true
+	}
+	urls := reflexURLRe.FindAllString(intent.Content, -1)
+	if len(urls) != 1 {
+		return "", false
+	}
+	lower := strings.ToLower(intent.Content)
+	if containsAnyKeyword(lower, fingerprintKeywords) {
+		return "fingerprint_lookup", true
+	}
+	if containsAnyKeyword(lower, probeKeywords) {
+		return "http_probe", true
+	}
+	return "", false
+}
+
+func containsAnyKeyword(lower string, keywords []string) bool {
+	for _, keyword := range keywords {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return false
 }

@@ -189,16 +189,19 @@ func (d *Dispatcher) decideExplore(ctx context.Context, p graph.Project, claim d
 		return !highRisk
 	}
 
-	verdict := d.cfg.Policy.Decide(result)
+	policyVerdict := d.cfg.Policy.Decide(result)
+	verdict := policyVerdict
 	if highRisk {
 		// Review, never auto-allow. At the planner point review means the
 		// intent is deferred; once all open intents are deferred, Reason is
 		// invoked with trigger intent_deferred.
 		verdict = decision.VerdictReview
 	}
-	d.cfg.logf("dispatch: plan decision task_type=%s claim_id=%s signature=%s model=%s threshold=%v decision=%s confidence=%.3f",
+	// Log the policy verdict and the effective verdict separately so a forced
+	// review is distinguishable from a policy review in the audit trail.
+	d.cfg.logf("dispatch: plan decision task_type=%s claim_id=%s signature=%s model=%s threshold=%v decision=%s effective=%s confidence=%.3f",
 		claim.TaskType, claim.ID, claim.Signature, result.Model,
-		allowThreshold(d.cfg.Policy), verdict, result.Confidence)
+		allowThreshold(d.cfg.Policy), policyVerdict, verdict, result.Confidence)
 
 	if d.cfg.ClaimStore != nil {
 		meta := decision.Meta{
@@ -228,6 +231,7 @@ func (d *Dispatcher) planClaim(p graph.Project, stats graphStats, intent openInt
 		IntentCount: stats.OrdinaryIntents,
 		OpenIntents: stats.OpenIntents,
 		IntentClass: intent.Type,
+		HintDigest:  fmt.Sprintf("hints=%d", stats.HintCount),
 	}
 	return decision.Claim{
 		ID:        fmt.Sprintf("%s:plan:%s", p.ID, intent.ID),
@@ -239,6 +243,9 @@ func (d *Dispatcher) planClaim(p graph.Project, stats graphStats, intent openInt
 		// A routing point must always keep "defer": it means "hand back to
 		// Reason", never human approval.
 		Options: []string{"accept", "defer"},
+		// Args is local invocation input for a later reflex; it is persisted for
+		// replay and never sent to JEV (I2).
+		Args: reflexArgs(intent),
 		Features: map[string]any{
 			"intent_class": intent.Type,
 			"risk":         riskClass(intent.Type, intent.Content),
@@ -254,9 +261,10 @@ func (d *Dispatcher) planClaim(p graph.Project, stats graphStats, intent openInt
 // and guardrail points; here a high-risk intent is simply never auto-allowed.
 var highRiskIntentTypes = []string{"exploit_idea", "exploit", "poc", "attack"}
 
-// highRiskContentWord matches English exploit markers on word boundaries so
-// benign words such as "exploitation" or "pocket" do not trip the gate.
-var highRiskContentWord = regexp.MustCompile(`(?i)\b(exploit|poc|attack)\b`)
+// highRiskContentWord matches English exploit markers and their common
+// inflections on word boundaries so benign words such as "exploitation",
+// "pocket" or "attacker" do not trip the gate.
+var highRiskContentWord = regexp.MustCompile(`(?i)\b(exploit(?:s|ed|ing)?|poc|attack(?:s|ed|ing)?)\b`)
 
 // highRiskContentSubstrings are the Chinese exploit markers. They are matched
 // as substrings because CJK text has no whitespace word boundaries. Common
@@ -400,6 +408,7 @@ func planSignature(stats graphStats, intent openIntent) string {
 		IntentCount: stats.OrdinaryIntents,
 		OpenIntents: stats.OpenIntents,
 		IntentClass: intent.Type,
+		HintDigest:  fmt.Sprintf("hints=%d", stats.HintCount),
 	})
 }
 
