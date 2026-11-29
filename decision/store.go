@@ -47,11 +47,27 @@ const claimTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
 const claimsSchema = `
 CREATE TABLE IF NOT EXISTS claims (
   id TEXT PRIMARY KEY, project_id TEXT, task_type TEXT, point TEXT, signature TEXT,
-  content TEXT, options_json TEXT, features_json TEXT, result_json TEXT,
+  content TEXT, options_json TEXT, features_json TEXT, args_json TEXT, result_json TEXT,
   model TEXT, threshold REAL, decision TEXT,
-  cost_tokens INTEGER, latency_ms INTEGER, outcome TEXT, reviewed_by TEXT, created_at TEXT
+  cost_tokens INTEGER, latency_ms INTEGER, outcome TEXT, reviewed_by TEXT,
+  created_at TEXT, updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_claims_signature ON claims(signature);
+`
+
+// claimHistorySchema is the append-only audit log. Every Save writes one row, so
+// re-judging a claim ID never destroys the earlier decision. ListBySignature and
+// CountBySignature read this table; claims is the current-state view.
+const claimHistorySchema = `
+CREATE TABLE IF NOT EXISTS claim_history (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT, project_id TEXT, task_type TEXT, point TEXT, signature TEXT,
+  content TEXT, options_json TEXT, features_json TEXT, args_json TEXT, result_json TEXT,
+  model TEXT, threshold REAL, decision TEXT,
+  cost_tokens INTEGER, latency_ms INTEGER, outcome TEXT, reviewed_by TEXT,
+  created_at TEXT, updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_claim_history_signature ON claim_history(signature);
 `
 
 // SQLiteClaimStore is the SQLite-backed ClaimStore. It is safe for concurrent
@@ -114,6 +130,78 @@ func migrateClaimStore(db *sql.DB, path string) error {
 	if _, err := db.Exec(claimsSchema); err != nil {
 		return fmt.Errorf("decision: apply claims schema: %w", err)
 	}
+	if err := ensureClaimColumns(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(claimHistorySchema); err != nil {
+		return fmt.Errorf("decision: apply claim history schema: %w", err)
+	}
+	if err := backfillClaimHistory(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureClaimColumns adds the columns introduced after the first claims schema.
+// CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so an old
+// database must be migrated in place.
+func ensureClaimColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(claims)`)
+	if err != nil {
+		return fmt.Errorf("decision: read claims columns: %w", err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			typ     string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("decision: scan claims columns: %w", err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("decision: iterate claims columns: %w", err)
+	}
+	rows.Close()
+
+	if !have["args_json"] {
+		if _, err := db.Exec(`ALTER TABLE claims ADD COLUMN args_json TEXT`); err != nil {
+			return fmt.Errorf("decision: add claims.args_json: %w", err)
+		}
+	}
+	if !have["updated_at"] {
+		if _, err := db.Exec(`ALTER TABLE claims ADD COLUMN updated_at TEXT`); err != nil {
+			return fmt.Errorf("decision: add claims.updated_at: %w", err)
+		}
+	}
+	return nil
+}
+
+// backfillClaimHistory seeds the history table from an upgraded claims table
+// exactly once. It is a no-op when history already has rows (including on a
+// fresh database after the first Save).
+func backfillClaimHistory(db *sql.DB) error {
+	if _, err := db.Exec(`
+INSERT INTO claim_history (
+  id, project_id, task_type, point, signature, content, options_json,
+  features_json, args_json, result_json, model, threshold, decision, cost_tokens,
+  latency_ms, outcome, reviewed_by, created_at, updated_at
+)
+SELECT id, project_id, task_type, point, signature, content, options_json,
+  features_json, args_json, result_json, model, threshold, decision, cost_tokens,
+  latency_ms, outcome, reviewed_by, created_at, updated_at
+FROM claims
+WHERE NOT EXISTS (SELECT 1 FROM claim_history LIMIT 1)`); err != nil {
+		return fmt.Errorf("decision: backfill claim history: %w", err)
+	}
 	return nil
 }
 
@@ -144,40 +232,34 @@ func (s *SQLiteClaimStore) Save(ctx context.Context, claim Claim, result Result,
 	if err != nil {
 		return fmt.Errorf("decision: marshal features: %w", err)
 	}
+	var argsJSON any
+	if claim.Args != nil {
+		encoded, err := json.Marshal(claim.Args)
+		if err != nil {
+			return fmt.Errorf("decision: marshal args: %w", err)
+		}
+		argsJSON = string(encoded)
+	}
 	resultJSON, err := json.Marshal(result)
 	if err != nil {
 		return fmt.Errorf("decision: marshal result: %w", err)
 	}
 
-	createdAt := time.Now().UTC().Format(claimTimeLayout)
+	now := time.Now().UTC().Format(claimTimeLayout)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("decision: begin save: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO claims (
+	// One append-only history row per decision. created_at is this Save's time,
+	// so ListBySignature returns the decisions in judgement order.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO claim_history (
   id, project_id, task_type, point, signature, content, options_json,
-  features_json, result_json, model, threshold, decision, cost_tokens,
-  latency_ms, outcome, reviewed_by, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
-ON CONFLICT(id) DO UPDATE SET
-  project_id=excluded.project_id,
-  task_type=excluded.task_type,
-  point=excluded.point,
-  signature=excluded.signature,
-  content=excluded.content,
-  options_json=excluded.options_json,
-  features_json=excluded.features_json,
-  result_json=excluded.result_json,
-  model=excluded.model,
-  threshold=excluded.threshold,
-  decision=excluded.decision,
-  cost_tokens=excluded.cost_tokens,
-  latency_ms=excluded.latency_ms,
-  outcome=excluded.outcome,
-  created_at=excluded.created_at`,
+  features_json, args_json, result_json, model, threshold, decision, cost_tokens,
+  latency_ms, outcome, reviewed_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
 		claim.ID,
 		claim.ProjectID,
 		claim.TaskType,
@@ -186,6 +268,7 @@ ON CONFLICT(id) DO UPDATE SET
 		claim.Content,
 		string(optionsJSON),
 		string(featuresJSON),
+		argsJSON,
 		string(resultJSON),
 		meta.Model,
 		meta.Threshold,
@@ -193,7 +276,56 @@ ON CONFLICT(id) DO UPDATE SET
 		meta.CostTokens,
 		meta.LatencyMS,
 		meta.Outcome,
-		createdAt,
+		now,
+		now,
+	); err != nil {
+		return fmt.Errorf("decision: insert claim history: %w", err)
+	}
+
+	// Current-state row. The conflict branch deliberately omits created_at and
+	// reviewed_by: the original creation time and any human reviewer survive a
+	// re-judgment.
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO claims (
+  id, project_id, task_type, point, signature, content, options_json,
+  features_json, args_json, result_json, model, threshold, decision, cost_tokens,
+  latency_ms, outcome, reviewed_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  project_id=excluded.project_id,
+  task_type=excluded.task_type,
+  point=excluded.point,
+  signature=excluded.signature,
+  content=excluded.content,
+  options_json=excluded.options_json,
+  features_json=excluded.features_json,
+  args_json=excluded.args_json,
+  result_json=excluded.result_json,
+  model=excluded.model,
+  threshold=excluded.threshold,
+  decision=excluded.decision,
+  cost_tokens=excluded.cost_tokens,
+  latency_ms=excluded.latency_ms,
+  outcome=excluded.outcome,
+  updated_at=excluded.updated_at`,
+		claim.ID,
+		claim.ProjectID,
+		claim.TaskType,
+		string(claim.Point),
+		claim.Signature,
+		claim.Content,
+		string(optionsJSON),
+		string(featuresJSON),
+		argsJSON,
+		string(resultJSON),
+		meta.Model,
+		meta.Threshold,
+		meta.Decision,
+		meta.CostTokens,
+		meta.LatencyMS,
+		meta.Outcome,
+		now,
+		now,
 	)
 	if err != nil {
 		return fmt.Errorf("decision: insert claim: %w", err)
@@ -205,17 +337,17 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 const claimColumns = `id, project_id, task_type, point, signature, content,
-	options_json, features_json, result_json, model, threshold, decision,
+	options_json, features_json, args_json, result_json, model, threshold, decision,
 	cost_tokens, latency_ms, outcome, reviewed_by, created_at`
 
-// ListBySignature returns every persisted claim with the given signature,
-// oldest first. An unknown signature yields an empty slice.
+// ListBySignature returns every recorded decision with the given signature,
+// oldest first (claim_history). An unknown signature yields an empty slice.
 func (s *SQLiteClaimStore) ListBySignature(ctx context.Context, signature string) ([]Record, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("decision: claim store is closed")
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+claimColumns+`
-		FROM claims WHERE signature = ? ORDER BY created_at, id`, signature)
+		FROM claim_history WHERE signature = ? ORDER BY created_at, seq`, signature)
 	if err != nil {
 		return nil, fmt.Errorf("decision: list claims: %w", err)
 	}
@@ -235,14 +367,14 @@ func (s *SQLiteClaimStore) ListBySignature(ctx context.Context, signature string
 	return records, nil
 }
 
-// CountBySignature returns how many claims share a signature.
+// CountBySignature returns how many recorded decisions share a signature.
 func (s *SQLiteClaimStore) CountBySignature(ctx context.Context, signature string) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("decision: claim store is closed")
 	}
 	var count int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM claims WHERE signature = ?`, signature).Scan(&count); err != nil {
+		`SELECT COUNT(*) FROM claim_history WHERE signature = ?`, signature).Scan(&count); err != nil {
 		return 0, fmt.Errorf("decision: count claims: %w", err)
 	}
 	return count, nil
@@ -253,6 +385,7 @@ func scanClaimRecord(sc interface{ Scan(...any) error }) (Record, error) {
 		record                         Record
 		point                          string
 		optionsJSON, featuresJSON      string
+		argsJSON                       sql.NullString
 		resultJSON                     string
 		costTokens, latencyMS          int64
 		threshold                      float64
@@ -271,6 +404,7 @@ func scanClaimRecord(sc interface{ Scan(...any) error }) (Record, error) {
 		&content,
 		&optionsJSON,
 		&featuresJSON,
+		&argsJSON,
 		&resultJSON,
 		&model,
 		&threshold,
@@ -297,6 +431,11 @@ func scanClaimRecord(sc interface{ Scan(...any) error }) (Record, error) {
 	}
 	if err := json.Unmarshal([]byte(featuresJSON), &claim.Features); err != nil {
 		return Record{}, fmt.Errorf("decision: decode features for %q: %w", id, err)
+	}
+	if argsJSON.Valid && strings.TrimSpace(argsJSON.String) != "" {
+		if err := json.Unmarshal([]byte(argsJSON.String), &claim.Args); err != nil {
+			return Record{}, fmt.Errorf("decision: decode args for %q: %w", id, err)
+		}
 	}
 
 	var result Result

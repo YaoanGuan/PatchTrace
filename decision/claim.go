@@ -10,6 +10,8 @@ package decision
 import (
 	"encoding/json"
 	"strings"
+
+	"AIxVuln/evidence"
 )
 
 // Judgment is the kind of typed question a claim asks the JEV service.
@@ -71,6 +73,10 @@ type Claim struct {
 	Point     Point
 	Options   []string       // closed options; routing points must include "defer"
 	Features  map[string]any // structural features only
+	// Args is the local-only invocation input for a reflex candidate (for
+	// example url/command/marker/intent_class). It is persisted for replay and
+	// mining but never sent to JEV: it may carry a raw target or command.
+	Args map[string]any
 }
 
 // knownTaskTypes is the closed set from the v3 contract.
@@ -138,24 +144,69 @@ func (c Claim) Validate() error {
 	return nil
 }
 
-// state flattens a claim into the JEV request state object.
+// state flattens a claim into the JEV request state object. Every value that
+// leaves the process is redacted first: JEV only receives de-identified state
+// (V3-R17). Args is deliberately never sent; it is local invocation input that
+// may contain raw targets and commands.
 func (c Claim) state() map[string]any {
+	content, _ := evidence.Redact(c.Content)
+	features := redactFeatureMap(c.Features)
 	state := map[string]any{
 		"engagement": c.ProjectID,
-		"context":    c.Content,
+		"context":    content,
 		"point":      string(c.Point),
 		"task_type":  c.TaskType,
 		"signature":  c.Signature,
 	}
 	for _, key := range []string{"target", "action"} {
-		if v, ok := c.Features[key]; ok {
+		if v, ok := features[key]; ok {
 			state[key] = v
 		}
 	}
-	if len(c.Features) > 0 {
-		state["features"] = c.Features
+	if len(features) > 0 {
+		state["features"] = features
 	}
 	return state
+}
+
+// redactFeatureMap deep-copies a feature map, redacting every string value so a
+// caller cannot smuggle a credential into the JEV request through a nested
+// structure. Non-string scalars are copied unchanged.
+func redactFeatureMap(features map[string]any) map[string]any {
+	if len(features) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(features))
+	for key, value := range features {
+		out[key] = redactFeatureValue(value)
+	}
+	return out
+}
+
+// redactFeatureValue recursively redacts string leaves inside maps and slices.
+func redactFeatureValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		redacted, _ := evidence.Redact(v)
+		return redacted
+	case map[string]any:
+		return redactFeatureMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = redactFeatureValue(item)
+		}
+		return out
+	case []string:
+		out := make([]string, len(v))
+		for i, item := range v {
+			redacted, _ := evidence.Redact(item)
+			out[i] = redacted
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // scoreRange reads optional min/max bounds from Features, defaulting to [0,1].
