@@ -41,7 +41,7 @@ go test ./dispatch/ -run TestReflex -v
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线待 T14/T15） |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（engagement_mode 接线待 T14/T15） |
-| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 未开始 |
+| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（路由依据入库接线待 T14） |
 | T13 | C2 | 旁路优化器 | R12 | G5 | 未开始 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 未开始 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 未开始 |
@@ -209,13 +209,15 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T12 指纹路由
 
-- [ ] `TestRouterMatchesKeywordToProduct`、`TestRouterNoMatchFallsBack`、`TestRouterRejectsFabricatedFingerprint`、`TestFingerprintLookupBuiltin`
-- [ ] 验红
-- [ ] `fingerprint/router.go` + `reflex/builtin/fingerprint_lookup.js`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestRouterMatchesKeywordToProduct`、`TestRouterNoMatchFallsBack`、`TestRouterRejectsFabricatedFingerprint`、`TestFingerprintLookupBuiltin`
+- [x] 验红
+- [x] `fingerprint/router.go` + `reflex/builtin/fingerprint_lookup.js`
+- [x] 验绿
+- [x] 提交 `7aec33c`
 
-证据：_待填_
+证据：`go test ./fingerprint/ ./reflex/builtin/ -race -count=1` → PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
+
+说明：V3-R11「路由依据入库」以 `RouteRecorder` 接缝交付，具体存储接线待 T14。
 
 ### T13 旁路优化器
 
