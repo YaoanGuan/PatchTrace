@@ -5,8 +5,8 @@
 //
 // The builtins are seeded into the reflex store with a fixed named-program
 // signature. That signature is not derived from a decision; T8/T12 choose a
-// builtin by name (http_probe, evidence_collect, stop_on_marker) and load it by
-// signature.
+// builtin by name (http_probe, evidence_collect, stop_on_marker,
+// fingerprint_lookup) and load it by signature.
 package builtin
 
 import (
@@ -24,9 +24,10 @@ var sources embed.FS
 // decision-derived: the v1 suffix lets a future incompatible rewrite be seeded
 // alongside the current program instead of silently replacing it.
 const (
-	HTTPProbeSignature       = "builtin:http_probe:v1"
-	EvidenceCollectSignature = "builtin:evidence_collect:v1"
-	StopOnMarkerSignature    = "builtin:stop_on_marker:v1"
+	HTTPProbeSignature         = "builtin:http_probe:v1"
+	EvidenceCollectSignature   = "builtin:evidence_collect:v1"
+	StopOnMarkerSignature      = "builtin:stop_on_marker:v1"
+	FingerprintLookupSignature = "builtin:fingerprint_lookup:v1"
 )
 
 // ArgsSchema documents the (target-free) argument shape each program accepts.
@@ -42,6 +43,9 @@ const (
 	stopOnMarkerArgsSchema = `{"type":"object","required":["command","marker"],` +
 		`"properties":{"command":{"type":"string"},"marker":{"type":"string"},` +
 		`"url":{"type":"string"}},` +
+		`"additionalProperties":false}`
+	fingerprintLookupArgsSchema = `{"type":"object","required":["url"],` +
+		`"properties":{"url":{"type":"string"}},` +
 		`"additionalProperties":false}`
 )
 
@@ -61,7 +65,8 @@ type Builtin struct {
 const builtinLanguage = "javascript"
 
 // catalog is the ordered, immutable set of builtins. The order is part of the
-// package contract: All returns http_probe, evidence_collect, stop_on_marker.
+// package contract: All returns http_probe, evidence_collect, stop_on_marker,
+// fingerprint_lookup.
 var catalog = []Builtin{
 	{
 		ID:         "builtin:http_probe",
@@ -93,6 +98,16 @@ var catalog = []Builtin{
 		Status:     "active",
 		Source:     mustSource("stop_on_marker.js"),
 	},
+	{
+		ID:         "builtin:fingerprint_lookup",
+		Name:       "fingerprint_lookup",
+		Signature:  FingerprintLookupSignature,
+		Version:    1,
+		Entry:      "run",
+		ArgsSchema: fingerprintLookupArgsSchema,
+		Status:     "active",
+		Source:     mustSource("fingerprint_lookup.js"),
+	},
 }
 
 // mustSource reads an embedded program. The file set is fixed at build time, so
@@ -106,7 +121,7 @@ func mustSource(name string) string {
 }
 
 // All returns a copy of the builtin catalog in stable order: http_probe,
-// evidence_collect, stop_on_marker.
+// evidence_collect, stop_on_marker, fingerprint_lookup.
 func All() []Builtin {
 	out := make([]Builtin, len(catalog))
 	copy(out, catalog)

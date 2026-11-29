@@ -360,13 +360,13 @@ func TestBuiltinStopOnMarkerFindsMarker(t *testing.T) {
 }
 
 // TestBuiltincatalogAndSeed verifies the builtin catalog is stable and Seed
-// writes three version-1 active rows idempotently.
+// writes four version-1 active rows idempotently.
 func TestBuiltinCatalogAndSeed(t *testing.T) {
 	all := All()
-	if len(all) != 3 {
-		t.Fatalf("All() returned %d builtins, want 3", len(all))
+	if len(all) != 4 {
+		t.Fatalf("All() returned %d builtins, want 4", len(all))
 	}
-	wantOrder := []string{"http_probe", "evidence_collect", "stop_on_marker"}
+	wantOrder := []string{"http_probe", "evidence_collect", "stop_on_marker", "fingerprint_lookup"}
 	for i, b := range all {
 		if b.Name != wantOrder[i] {
 			t.Fatalf("All()[%d].Name = %q, want %q", i, b.Name, wantOrder[i])
@@ -390,8 +390,10 @@ func TestBuiltinCatalogAndSeed(t *testing.T) {
 	}
 	if all[0].Signature != HTTPProbeSignature ||
 		all[1].Signature != EvidenceCollectSignature ||
-		all[2].Signature != StopOnMarkerSignature {
-		t.Fatalf("signatures = %q/%q/%q", all[0].Signature, all[1].Signature, all[2].Signature)
+		all[2].Signature != StopOnMarkerSignature ||
+		all[3].Signature != FingerprintLookupSignature {
+		t.Fatalf("signatures = %q/%q/%q/%q",
+			all[0].Signature, all[1].Signature, all[2].Signature, all[3].Signature)
 	}
 	if _, ok := ByName("does_not_exist"); ok {
 		t.Fatal("ByName matched an unknown name")
@@ -419,5 +421,85 @@ func TestBuiltinCatalogAndSeed(t *testing.T) {
 		if got.Version != 1 || got.Status != "active" || got.Signature != b.Signature {
 			t.Fatalf("%s row = version %d status %q signature %q", b.Name, got.Version, got.Status, got.Signature)
 		}
+	}
+}
+
+// TestFingerprintLookupBuiltin drives the fourth builtin end to end. It checks
+// the exact bounded curl shape, that the reported fact carries the Server and
+// X-Powered-By headers for the Go router to classify, and that invalid input
+// throws before the sandbox boundary. The script itself must not claim a
+// product: it only reports objective header facts.
+func TestFingerprintLookupBuiltin(t *testing.T) {
+	stdout := "HTTP/1.1 200 OK\r\n" +
+		"Server: nginx/1.18.0\r\n" +
+		"X-Powered-By: PHP/8.1.2\r\n" +
+		"\r\n" +
+		"<body/>"
+
+	var gotCommand string
+	calls := 0
+	rt := &reflex.Runtime{
+		DefaultTimeout: time.Second,
+		Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+			calls++
+			gotCommand = command
+			return stdout, "", 0, nil
+		},
+	}
+
+	b := mustBuiltin(t, "fingerprint_lookup")
+	in := builtinInput(t, map[string]any{"url": "http://target.test/"})
+	out, err := rt.Run(context.Background(), b.Source, in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("execute called %d times, want 1", calls)
+	}
+
+	wantCommand := "curl -sS -D - --max-redirs 0 --max-time 20 'http://target.test/'"
+	if gotCommand != wantCommand {
+		t.Fatalf("command = %q, want %q", gotCommand, wantCommand)
+	}
+
+	for _, want := range []string{
+		`server="nginx/1.18.0"`,
+		`x_powered_by="PHP/8.1.2"`,
+		"status=200",
+	} {
+		if !strings.Contains(out.Fact, want) {
+			t.Fatalf("fact %q missing %q", out.Fact, want)
+		}
+	}
+	if strings.Contains(out.Fact, "<body/>") {
+		t.Fatalf("fact leaked body content: %q", out.Fact)
+	}
+	if out.Stop {
+		t.Fatal("fingerprint_lookup must not set Stop")
+	}
+
+	invalid := []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "missing-url", args: map[string]any{}},
+		{name: "empty-url", args: map[string]any{"url": "   "}},
+		{name: "bad-scheme", args: map[string]any{"url": "ftp://target.test/x"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			execCalls := 0
+			rt := &reflex.Runtime{
+				DefaultTimeout: time.Second,
+				Exec:           execFunc("", "", 0, nil, &execCalls),
+			}
+			in := builtinInput(t, tc.args)
+			if _, err := rt.Run(context.Background(), b.Source, in); err == nil {
+				t.Fatal("expected an argument validation error")
+			}
+			if execCalls != 0 {
+				t.Fatalf("invalid args executed a command %d time(s)", execCalls)
+			}
+		})
 	}
 }
