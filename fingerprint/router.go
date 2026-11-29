@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -238,7 +239,13 @@ func Route(ctx context.Context, r Router, response string, source RuleSource, re
 	}
 
 	result.Fallback = true
-	if source == nil {
+	if strings.TrimSpace(response) == "" {
+		// A blank response carries nothing to search for; calling Search with an
+		// empty query would only invite the rule base to return arbitrary rules.
+		result.Basis = "empty response"
+		return finishRoute(ctx, result, record, nil)
+	}
+	if !sourceAvailable(source) {
 		result.Basis = "fallback search unavailable"
 		return finishRoute(ctx, result, record, nil)
 	}
@@ -246,6 +253,23 @@ func Route(ctx context.Context, r Router, response string, source RuleSource, re
 	rules, searchErr := source.Search(oneLine(response, fallbackQueryLimit), fallbackSearchLimit)
 	result.Rules = rules
 	return finishRoute(ctx, result, record, searchErr)
+}
+
+// sourceAvailable reports whether the fallback source can actually be called.
+// A non-nil interface can still hold a typed nil pointer (for example a
+// *patchintel.RuleBase that was never opened); calling a method on it would
+// panic or misbehave, so it is treated as unavailable.
+func sourceAvailable(source RuleSource) bool {
+	if source == nil {
+		return false
+	}
+	v := reflect.ValueOf(source)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
+		return !v.IsNil()
+	default:
+		return true
+	}
 }
 
 // finishRoute calls the recorder once and resolves which error to surface. The
