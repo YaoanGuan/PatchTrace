@@ -12,6 +12,11 @@ import (
 //go:embed reflex/generate.md
 var reflexGenerateTemplate string
 
+// reflexOptimizeTemplate is the embedded reflex bypass-optimizer prompt.
+//
+//go:embed reflex/optimize.md
+var reflexOptimizeTemplate string
+
 // ReflexGeneratePrompt renders the reflex generation prompt for the given
 // decision signature and de-identified claim example. The template must be
 // present at build time (it is embedded), so missing placeholders silently
@@ -21,4 +26,16 @@ func ReflexGeneratePrompt(signature, example string) string {
 		"{{SIGNATURE}}", signature,
 		"{{EXAMPLE}}", example,
 	).Replace(reflexGenerateTemplate)
+}
+
+// ReflexOptimizePrompt renders the reflex bypass-optimizer prompt for one
+// active reflex and its recent run examples. The examples argument is already
+// formatted as one line per run; this function performs no formatting.
+func ReflexOptimizePrompt(name, signature, source, examples string) string {
+	return strings.NewReplacer(
+		"{{NAME}}", name,
+		"{{SIGNATURE}}", signature,
+		"{{SOURCE}}", source,
+		"{{EXAMPLES}}", examples,
+	).Replace(reflexOptimizeTemplate)
 }
