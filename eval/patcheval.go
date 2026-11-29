@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"AIxVuln/decision"
 	"AIxVuln/dispatch"
 	"AIxVuln/dispatch/worker"
 	"AIxVuln/graph"
@@ -76,12 +77,18 @@ type RunResult struct {
 	Finding     bool  `json:"finding"`
 	TrialRounds int   `json:"trial_rounds"`
 	Tokens      int64 `json:"tokens"`
+	// V3 is optional per-run v3 instrumentation. Nil (the default) keeps the
+	// legacy JSON line unchanged.
+	V3 *RunV3 `json:"v3,omitempty"`
 }
 
 // Report is the full evaluation: every repetition plus the summary metrics.
 type Report struct {
 	Runs    []RunResult `json:"runs"`
 	Metrics Metrics     `json:"metrics"`
+	// V3 is only set when a run carried v3 instrumentation or Options.JEVReplay
+	// was supplied. Nil keeps the legacy summary line unchanged.
+	V3 *V3Metrics `json:"v3,omitempty"`
 }
 
 // JSON renders the report as newline-delimited JSON: one RunResult per line
@@ -95,8 +102,9 @@ func (r Report) JSON() ([]byte, error) {
 		}
 	}
 	if err := enc.Encode(struct {
-		Metrics Metrics `json:"metrics"`
-	}{Metrics: r.Metrics}); err != nil {
+		Metrics Metrics    `json:"metrics"`
+		V3      *V3Metrics `json:"v3,omitempty"`
+	}{Metrics: r.Metrics, V3: r.V3}); err != nil {
 		return nil, fmt.Errorf("eval: encode summary: %w", err)
 	}
 	return []byte(b.String()), nil
@@ -115,6 +123,9 @@ type Observation struct {
 	// Results are the worker outputs produced by the repetition. Tokens are
 	// estimated from them because worker.Result carries no token count.
 	Results []worker.Result
+	// V3 is optional v3 instrumentation for the repetition; nil for legacy
+	// runs.
+	V3 *RunV3
 }
 
 // RunInput is everything one repetition may need.
@@ -174,6 +185,10 @@ type Options struct {
 
 	// MaxDuration bounds one default-lane repetition. Zero means 30s.
 	MaxDuration time.Duration
+
+	// JEVReplay is an optional offline JEV replay summary folded into the v3
+	// metrics. Nil leaves the JEV fields zero.
+	JEVReplay *decision.ReplayReport
 }
 
 // defaultTokens is the documented token estimate: one token per four bytes of
@@ -222,7 +237,23 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			runs = append(runs, result)
 		}
 	}
-	return Report{Runs: runs, Metrics: computeMetrics(runs)}, nil
+	instrumented := opts.JEVReplay != nil
+	if !instrumented {
+		for _, run := range runs {
+			if run.V3 != nil {
+				instrumented = true
+				break
+			}
+		}
+	}
+	report := Report{Runs: runs, Metrics: computeMetrics(runs)}
+	// Only attach the v3 summary when there is v3 data, so legacy output stays
+	// byte-identical.
+	if instrumented {
+		metrics := ComputeV3Metrics(runs, opts.JEVReplay)
+		report.V3 = &metrics
+	}
+	return report, nil
 }
 
 func runOne(ctx context.Context, opts Options, condition string, run int, runOnce RunOnceFunc, tokens func(worker.Result) int64) (RunResult, error) {
@@ -277,6 +308,7 @@ func runOne(ctx context.Context, opts Options, condition string, run int, runOnc
 		Finding:     observation.Finding,
 		TrialRounds: observation.TrialRounds,
 		Tokens:      total,
+		V3:          observation.V3,
 	}, nil
 }
 
