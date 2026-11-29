@@ -40,7 +40,8 @@ const (
 		`"properties":{"command":{"type":"string"},"workdir":{"type":"string"}},` +
 		`"additionalProperties":false}`
 	stopOnMarkerArgsSchema = `{"type":"object","required":["command","marker"],` +
-		`"properties":{"command":{"type":"string"},"marker":{"type":"string"}},` +
+		`"properties":{"command":{"type":"string"},"marker":{"type":"string"},` +
+		`"url":{"type":"string"}},` +
 		`"additionalProperties":false}`
 )
 

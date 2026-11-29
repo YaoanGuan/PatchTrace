@@ -118,6 +118,36 @@ func TestBuiltinHTTPProbeCapturesEvidence(t *testing.T) {
 	}
 }
 
+// TestBuiltinHTTPProbeQuotesURL is the regression test for shell-quoting the
+// URL. A URL carrying &, ;, a space and # must reach execute as one shell
+// argument; otherwise bash would split it, background curl, run an assignment,
+// or comment out the rest of the command.
+func TestBuiltinHTTPProbeQuotesURL(t *testing.T) {
+	rawURL := "https://x.test/?a=1&b=2;echo pwned #frag"
+	var gotCommand string
+	rt := &reflex.Runtime{
+		DefaultTimeout: time.Second,
+		Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+			gotCommand = command
+			return "HTTP/1.1 200 OK\r\n\r\nok", "", 0, nil
+		},
+	}
+
+	b := mustBuiltin(t, "http_probe")
+	in := builtinInput(t, map[string]any{"url": rawURL})
+	if _, err := rt.Run(context.Background(), b.Source, in); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	want := "curl -sS -D - --max-redirs 0 --max-time 20 '" + rawURL + "'"
+	if gotCommand != want {
+		t.Fatalf("command = %q, want %q", gotCommand, want)
+	}
+	if !strings.Contains(gotCommand, rawURL) {
+		t.Fatalf("fake exec did not receive the full url: %q", gotCommand)
+	}
+}
+
 // TestBuiltinEvidenceCollectOnFailure verifies that a non-zero command exit is
 // still reported as objective evidence: no error, no Stop, and a fact that
 // names the exit code and a stderr excerpt.
@@ -151,54 +181,120 @@ func TestBuiltinEvidenceCollectOnFailure(t *testing.T) {
 	}
 }
 
-// TestBuiltinStopOnMarkerRefutes verifies both refutation triggers: the marker
-// is absent from stdout, or the command exits 404-like. Both must set Stop and
-// produce a refuting fact.
+// TestBuiltinStopOnMarkerRefutes verifies the refutation triggers keyed on the
+// real HTTP status in url mode and on the marker in command mode.
+//
+//   - url mode: a fake curl response carrying HTTP/1.1 404 and a body that does
+//     contain the marker must refute on the status, not claim the marker is
+//     missing.
+//   - command mode with the marker absent must refute and say "not found".
+//   - command mode with the marker present must not refute and say "found".
 func TestBuiltinStopOnMarkerRefutes(t *testing.T) {
-	cases := []struct {
-		name   string
-		stdout string
-		code   int
-	}{
-		{name: "marker-absent", stdout: "service reachable\nno matching banner\n", code: 0},
-		{name: "exit-404", stdout: "flag{CVE-2026-0001}\n", code: 404},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			rt := &reflex.Runtime{
-				DefaultTimeout: time.Second,
-				Exec:           execFunc(tc.stdout, "", tc.code, nil, &calls),
-			}
-			b := mustBuiltin(t, "stop_on_marker")
-			in := builtinInput(t, map[string]any{
-				"command": "curl -s http://target.test/probe",
-				"marker":  "CVE-2026-0001",
-			})
-			out, err := rt.Run(context.Background(), b.Source, in)
-			if err != nil {
-				t.Fatalf("Run: %v", err)
-			}
-			if calls != 1 {
-				t.Fatalf("execute called %d times, want 1", calls)
-			}
-			if !out.Stop {
-				t.Fatalf("want Stop=true, outcome=%+v", out)
-			}
-			if out.Fact == "" {
-				t.Fatal("refuting fact is empty")
-			}
-			if !strings.Contains(out.Fact, "not found") {
-				t.Fatalf("fact does not say not found: %q", out.Fact)
-			}
-			if !strings.Contains(out.Fact, "refuted") {
-				t.Fatalf("fact does not say refuted: %q", out.Fact)
-			}
-			if !strings.Contains(out.Fact, "exit="+itoa(tc.code)) {
-				t.Fatalf("fact missing exit code: %q", out.Fact)
-			}
+	t.Run("url-404-marker-present", func(t *testing.T) {
+		calls := 0
+		var gotCommand string
+		rt := &reflex.Runtime{
+			DefaultTimeout: time.Second,
+			Exec: func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+				calls++
+				gotCommand = command
+				return "HTTP/1.1 404 Not Found\r\n" +
+					"Content-Type: text/plain\r\n" +
+					"\r\n" +
+					"flag{CVE-2026-0001}\n", "", 0, nil
+			},
+		}
+		b := mustBuiltin(t, "stop_on_marker")
+		in := builtinInput(t, map[string]any{
+			"command": "curl -s http://target.test/probe",
+			"url":     "http://target.test/missing",
+			"marker":  "CVE-2026-0001",
 		})
-	}
+		out, err := rt.Run(context.Background(), b.Source, in)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("execute called %d times, want 1", calls)
+		}
+		wantCommand := "curl -sS -D - --max-redirs 0 --max-time 20 'http://target.test/missing'"
+		if gotCommand != wantCommand {
+			t.Fatalf("probe command = %q, want %q", gotCommand, wantCommand)
+		}
+		if !out.Stop {
+			t.Fatalf("want Stop=true, outcome=%+v", out)
+		}
+		if !strings.Contains(out.Fact, "status=404") {
+			t.Fatalf("fact does not name the real 404 status: %q", out.Fact)
+		}
+		if strings.Contains(out.Fact, "not found") {
+			t.Fatalf("404 refutation must not claim the marker is missing: %q", out.Fact)
+		}
+		if !strings.Contains(out.Fact, "refuted") {
+			t.Fatalf("fact does not say refuted: %q", out.Fact)
+		}
+	})
+
+	t.Run("command-marker-absent", func(t *testing.T) {
+		calls := 0
+		rt := &reflex.Runtime{
+			DefaultTimeout: time.Second,
+			Exec:           execFunc("service reachable\nno matching banner\n", "", 0, nil, &calls),
+		}
+		b := mustBuiltin(t, "stop_on_marker")
+		in := builtinInput(t, map[string]any{
+			"command": "curl -s http://target.test/probe",
+			"marker":  "CVE-2026-0001",
+		})
+		out, err := rt.Run(context.Background(), b.Source, in)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("execute called %d times, want 1", calls)
+		}
+		if !out.Stop {
+			t.Fatalf("want Stop=true, outcome=%+v", out)
+		}
+		if !strings.Contains(out.Fact, "not found") {
+			t.Fatalf("fact does not say not found: %q", out.Fact)
+		}
+		if !strings.Contains(out.Fact, "refuted") {
+			t.Fatalf("fact does not say refuted: %q", out.Fact)
+		}
+		if !strings.Contains(out.Fact, "exit=0") {
+			t.Fatalf("fact missing exit code: %q", out.Fact)
+		}
+	})
+
+	t.Run("command-marker-present", func(t *testing.T) {
+		calls := 0
+		rt := &reflex.Runtime{
+			DefaultTimeout: time.Second,
+			Exec:           execFunc("banner says CVE-2026-0001 here\n", "", 0, nil, &calls),
+		}
+		b := mustBuiltin(t, "stop_on_marker")
+		in := builtinInput(t, map[string]any{
+			"command": "curl -s http://target.test/probe",
+			"marker":  "CVE-2026-0001",
+		})
+		out, err := rt.Run(context.Background(), b.Source, in)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("execute called %d times, want 1", calls)
+		}
+		if out.Stop {
+			t.Fatalf("present marker must not set Stop, outcome=%+v", out)
+		}
+		if !strings.Contains(out.Fact, "found") {
+			t.Fatalf("fact does not say found: %q", out.Fact)
+		}
+		if strings.Contains(out.Fact, "not found") {
+			t.Fatalf("fact claims the present marker is missing: %q", out.Fact)
+		}
+	})
 }
 
 // TestBuiltinRequiresExplicitCommand verifies every script validates its
@@ -218,6 +314,7 @@ func TestBuiltinRequiresExplicitCommand(t *testing.T) {
 		{name: "stop-on-marker-no-command", builtin: "stop_on_marker", args: map[string]any{"marker": "M"}},
 		{name: "stop-on-marker-no-marker", builtin: "stop_on_marker", args: map[string]any{"command": "echo M"}},
 		{name: "stop-on-marker-empty-marker", builtin: "stop_on_marker", args: map[string]any{"command": "echo M", "marker": ""}},
+		{name: "stop-on-marker-bad-url", builtin: "stop_on_marker", args: map[string]any{"command": "echo M", "marker": "M", "url": "ftp://target.test/x"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -323,27 +420,4 @@ func TestBuiltinCatalogAndSeed(t *testing.T) {
 			t.Fatalf("%s row = version %d status %q signature %q", b.Name, got.Version, got.Status, got.Signature)
 		}
 	}
-}
-
-// itoa avoids importing strconv just for test messages.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

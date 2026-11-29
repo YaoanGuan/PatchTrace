@@ -97,7 +97,11 @@ function run(a, read, step, occurrence) {
     }
   }
 
-  var parts = ["curl", "-sS", "-D", "-", "--max-redirs", "0", "--max-time", "20", url];
+  // The URL is LLM-authored JSON, so it is shell-quoted exactly like header
+  // values. Without quoting, a normal URL containing & backgrounds curl and
+  // makes bash run the rest as an assignment, while ;, $(), backticks, spaces
+  // and # inject or comment out the remainder of the command.
+  var parts = ["curl", "-sS", "-D", "-", "--max-redirs", "0", "--max-time", "20", shQuote(url)];
   var cmd = parts.join(" ");
   if (headerParts.length > 0) {
     cmd += " " + headerParts.join(" ");
