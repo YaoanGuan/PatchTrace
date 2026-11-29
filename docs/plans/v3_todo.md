@@ -42,7 +42,7 @@ go test ./dispatch/ -run TestReflex -v
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线待 T14/T15） |
 | T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（engagement_mode 接线待 T14/T15） |
 | T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（路由依据入库接线待 T14） |
-| T13 | C2 | 旁路优化器 | R12 | G5 | 未开始 |
+| T13 | C2 | 旁路优化器 | R12 | G5 | 已验收 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 未开始 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 未开始 |
 | T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 48h 最小已验收（完整待 C2） |
@@ -221,13 +221,15 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T13 旁路优化器
 
-- [ ] `TestOptimizerRequiresSampleSize`、`TestOptimizerPromotesOnlyOnABWin`、`TestOptimizerRollsBackOnRegression`、`TestOptimizerCostsCounted`
-- [ ] 验红
-- [ ] `reflexopt/optimizer.go` + `eval/reflex_eval.go`
-- [ ] 验绿
-- [ ] （待用户要求）提交
+- [x] `TestOptimizerRequiresSampleSize`、`TestOptimizerPromotesOnlyOnABWin`、`TestOptimizerRollsBackOnRegression`、`TestOptimizerCostsCounted`
+- [x] 验红
+- [x] `reflexopt/optimizer.go` + `eval/reflex_eval.go` + `prompts/reflex/optimize.md`
+- [x] 验绿
+- [x] 提交 `86a572f`、`d3492cb`
 
-证据：_待填_
+证据：`go test ./reflexopt/ ./eval/ -race -count=1` → 全 PASS；review Approved（1 项 Important 经 fix round 1 修复，7 项 Minor 已记录）。
+
+说明：`eval/patcheval.go` / `patcheval_test.go` 未改动，只在 `eval/` 新增 `reflex_eval.go` 与测试。
 
 ### T14 指标 + JEV 回放
 
