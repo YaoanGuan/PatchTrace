@@ -65,6 +65,9 @@ type Executor struct {
 	// reflex is the optional short-circuit runner. A nil value keeps run on the
 	// original LLM-only path.
 	reflex *ReflexRunner
+	// usage persists per-project LLM token totals. A nil value keeps the
+	// in-memory llm tracker only; it never changes scheduling.
+	usage *UsageStore
 
 	mu          sync.Mutex
 	inFlight    int
@@ -202,6 +205,16 @@ func (e *Executor) SetBootstrapOptions(opts tasks.BootstrapOptions) {
 	e.bootstrapOpts = opts
 }
 
+// SetUsageStore installs the token usage store. A nil store leaves metering
+// in memory only. The store is observational: recording failures are logged
+// and never abort a task.
+func (e *Executor) SetUsageStore(store *UsageStore) {
+	if e == nil {
+		return
+	}
+	e.usage = store
+}
+
 func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 	// Defers run LIFO: release the counts before Done so Wait returning means
 	// the executor is fully quiescent.
@@ -241,6 +254,13 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+
+	// Every driver call carries the project id and is metered against the
+	// project's cumulative LLM usage. The wrapper is observational; a nil
+	// usage store only loses persistence.
+	if metered := newMeteredDriver(driver, e.usage, decisionProjectID(dec, p)); metered != nil {
+		driver = metered
 	}
 
 	err := e.invoke(runCtx, dec, p, driver)

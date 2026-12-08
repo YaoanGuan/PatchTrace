@@ -89,6 +89,7 @@ func (d *nativeDriver) Execute(ctx context.Context, t Task) (Result, error) {
 	}
 	callCtx, cancel := timeoutContext(ctx, t.Timeout)
 	defer cancel()
+	callCtx = WithProjectID(callCtx, t.ProjectID)
 	raw, err := d.complete(callCtx, prompt)
 	if err != nil {
 		return Result{}, err
@@ -114,6 +115,7 @@ func (d *nativeDriver) Conclude(ctx context.Context, t Task) (Result, error) {
 	}
 	callCtx, cancel := timeoutContext(ctx, timeout)
 	defer cancel()
+	callCtx = WithProjectID(callCtx, t.ProjectID)
 	raw, err := d.complete(callCtx, prompt)
 	if err != nil {
 		return Result{}, err
@@ -177,9 +179,9 @@ func (d *nativeDriver) complete(ctx context.Context, prompt string) (string, err
 	if cli == nil {
 		return "", fmt.Errorf("native worker: llm client is not configured for section %q", d.cfg.Section)
 	}
-	resp, err := llm.RequestLLM(cli, ctx, model, []llm.Message{
+	resp, err := llm.RequestLLMWithOpts(cli, ctx, model, []llm.Message{
 		{Role: llm.RoleUser, Content: prompt},
-	}, nil)
+	}, nil, llm.RequestLLMOpts{ProjectName: ProjectIDFrom(ctx)})
 	if err != nil {
 		return "", fmt.Errorf("native worker: llm call failed: %w", err)
 	}

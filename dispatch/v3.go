@@ -26,6 +26,9 @@ const (
 
 	v3DefaultAllowThreshold  = 0.9
 	v3DefaultReviewThreshold = 0.8
+	v3DefaultJevTimeoutMS    = 10000
+	v3DefaultJEVAPIMode      = "bridge"
+	v3DefaultJEVModel        = "jev-latest"
 	v3DefaultGenerateThresh  = 3
 	v3DefaultSampleRate      = 0.1
 	v3DefaultEngagementMode  = "validation"
@@ -38,6 +41,9 @@ type V3Settings struct {
 	DecisionMode      string // off | remote | heuristic
 	JEVBaseURL        string
 	JEVAPIKey         string
+	JEVAPIMode        string  // bridge | systemone
+	JEVModel          string  // official System One model name
+	JEVTimeoutMS      int     // default 10000; a real model judge exceeds the client's 1s test default
 	AllowThreshold    float64 // default 0.9
 	ReviewThreshold   float64 // default 0.8
 	ReflexEnabled     bool
@@ -63,6 +69,9 @@ func LoadV3Settings() V3Settings {
 		DecisionMode:      normalizeDecisionMode(getV3("decision_mode", "off")),
 		JEVBaseURL:        strings.TrimSpace(getV3("jev_base_url", "")),
 		JEVAPIKey:         strings.TrimSpace(getV3("jev_api_key", "")),
+		JEVAPIMode:        normalizeJEVAPIMode(getV3("jev_api_mode", v3DefaultJEVAPIMode)),
+		JEVModel:          strings.TrimSpace(getV3("jev_model", v3DefaultJEVModel)),
+		JEVTimeoutMS:      getV3Int("jev_timeout_ms", v3DefaultJevTimeoutMS),
 		AllowThreshold:    getV3Float("jev_allow_threshold", v3DefaultAllowThreshold),
 		ReviewThreshold:   getV3Float("jev_review_threshold", v3DefaultReviewThreshold),
 		ReflexEnabled:     getV3Bool("reflex_enabled", false),
@@ -79,7 +88,25 @@ func LoadV3Settings() V3Settings {
 	if settings.ReviewThreshold <= 0 {
 		settings.ReviewThreshold = v3DefaultReviewThreshold
 	}
+	if settings.JEVTimeoutMS <= 0 {
+		settings.JEVTimeoutMS = v3DefaultJevTimeoutMS
+	}
+	if settings.JEVModel == "" {
+		settings.JEVModel = v3DefaultJEVModel
+	}
 	return settings
+}
+
+func normalizeJEVAPIMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "bridge":
+		return "bridge"
+	case "systemone", "system_one", "official", "typesafe":
+		return "systemone"
+	default:
+		v3Warn("unknown jev_api_mode %q; treating as bridge", raw)
+		return "bridge"
+	}
 }
 
 func getV3(key, fallback string) string {
@@ -210,11 +237,7 @@ func ComposeV3(s V3Settings, deps V3Deps) (*V3Components, error) {
 		if s.JEVBaseURL == "" {
 			return cleanup(errors.New("dispatch: remote decision mode requires jev_base_url"))
 		}
-		components.Decider = decision.RemoteDecider{Client: &decision.JevClient{
-			BaseURL: s.JEVBaseURL,
-			APIKey:  s.JEVAPIKey,
-			HTTP:    deps.HTTP,
-		}}
+		components.Decider = newRemoteDecider(s, jevHTTPClient(s, deps.HTTP))
 	case "heuristic":
 		components.Decider = decision.HeuristicDecider{}
 	case "off":
@@ -266,15 +289,52 @@ func ComposeV3(s V3Settings, deps V3Deps) (*V3Components, error) {
 		if s.JEVBaseURL == "" {
 			return cleanup(errors.New("dispatch: guardrail requires jev_base_url"))
 		}
-		guardrail := safety.NewRemoteGuardrail(s.JEVBaseURL)
-		if deps.HTTP != nil {
-			guardrail.Client = deps.HTTP
+		if s.JEVAPIMode == "systemone" {
+			guardrail := safety.NewSystemOneGuardrail(s.JEVBaseURL)
+			guardrail.APIKey = s.JEVAPIKey
+			guardrail.Model = s.JEVModel
+			guardrail.Client = jevHTTPClient(s, deps.HTTP)
+			components.Guardrail = guardrail
+		} else {
+			guardrail := safety.NewRemoteGuardrail(s.JEVBaseURL)
+			if deps.HTTP != nil {
+				guardrail.Client = deps.HTTP
+			}
+			components.Guardrail = guardrail
 		}
-		components.Guardrail = guardrail
 		components.Auditor = logAuditor{}
 	}
 
 	return components, nil
+}
+
+// jevHTTPClient returns the injected client, or one whose timeout matches the
+// configured judge budget. The bridge client's 1s default is only suitable for
+// httptest fakes; a real model judge needs several seconds.
+func jevHTTPClient(s V3Settings, injected *http.Client) *http.Client {
+	if injected != nil {
+		return injected
+	}
+	return &http.Client{Timeout: time.Duration(s.JEVTimeoutMS) * time.Millisecond}
+}
+
+// newRemoteDecider selects the wire client for the configured backend. The
+// default stays the local /v1/judge bridge; jev_api_mode=systemone selects the
+// official TypeSafe /v1/systemone contract.
+func newRemoteDecider(s V3Settings, client *http.Client) decision.Decider {
+	if s.JEVAPIMode == "systemone" {
+		return decision.RemoteDecider{Client: &decision.SystemOneClient{
+			BaseURL: s.JEVBaseURL,
+			APIKey:  s.JEVAPIKey,
+			Model:   s.JEVModel,
+			HTTP:    client,
+		}}
+	}
+	return decision.RemoteDecider{Client: &decision.JevClient{
+		BaseURL: s.JEVBaseURL,
+		APIKey:  s.JEVAPIKey,
+		HTTP:    client,
+	}}
 }
 
 // Apply wires the composed components onto the lane. It never clears a caller

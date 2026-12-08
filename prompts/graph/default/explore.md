@@ -14,25 +14,22 @@
 {"accepted":true,"data":{"description":"..."}}
 ```
 
-若本轮结论构成对当前意图的明确判决，可以在 `data` 中附加可选字段：
+若本轮结论构成对当前意图的明确判决，必须通过一条可执行命令和它的可证伪预期来表达，Runner 会替你执行并记录客观结果：
 
 ```json
-{"accepted":true,"data":{"description":"...","verdict":"support","evidence_ref":"...","target":"..."}}
+{"accepted":true,"data":{"description":"...","command":"cat /tmp/ev.txt","workdir":"/tmp","expect":{"exit":0,"stdout_contains":"PWNED_DECORATOR"},"evidence_ref":"/tmp/ev.txt","target":"..."}}
 ```
 
-- `verdict`：可选，只能取 `support`（证据支持当前意图）或 `refute`（证据反驳当前意图）。没有明确判决时不要填写。
+- `command`：必填（有判决时），交给沙箱执行的完整 shell 命令（应可复现、无破坏性）。
+- `workdir`：可选，命令的工作目录；缺省时由沙箱默认目录决定。
+- `expect`：必填（有判决时），声明“如果当前意图成立，这条命令应当产生的可机检结果”。可用字段：
+  - `exit`：期望退出码（整数）；
+  - `stdout_contains`：stdout 必须包含的字符串（选一个能唯一标志证据的片段，如标记值、状态码）；
+  - `stderr_contains`：stderr 必须包含的字符串。
+  至少填写一项。
+- Runner 用实际退出码/stdout/stderr 对照 `expect`：全部满足记 `support`，命令成功但未满足记 `refute`；命令失败（非零退出）不产出判决。`verdict` 字段不再需要填写，即使填写也会被实际结果覆盖。
 - `evidence_ref`：可选，指向承载证据的沙箱文件或输出路径。
 - `target`：可选，判决针对的图中节点编号；缺省为当前意图，只有已存在的节点才会被采用。
-
-若需要在沙箱中实际执行验证命令，可在 `data` 中附加可选字段，Runner 会替你执行并记录客观结果：
-
-```json
-{"accepted":true,"data":{"description":"...","command":"...","workdir":"...","verdict":"support","evidence_ref":"...","target":"..."}}
-```
-
-- `command`：可选，交给沙箱执行的完整 shell 命令（应可复现、无破坏性）。
-- `workdir`：可选，命令的工作目录；缺省时由沙箱默认目录决定。
-- 请在 `description` 中说明这条命令的预期结果（例如“预期返回 200 并进入 eval 分支”）；Runner 会把实际退出码、stdout 与 stderr 追加到客观结论中。
 
 只有在确实应当拒绝任务时才返回：
 

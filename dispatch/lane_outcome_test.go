@@ -80,7 +80,7 @@ func TestStartLaneExploreVerdictFeedsRuleBase(t *testing.T) {
 	driver := &laneExploreDriver{
 		name: "fake-explore",
 		raw: `{"accepted":true,"data":{"description":"` + laneExploreDescription +
-			`","verdict":"support","command":"echo pwn","workdir":"/tmp"}}`,
+			`","verdict":"support","expect":{"exit":0,"stdout_contains":"pwn"},"command":"echo pwn","workdir":"/tmp"}}`,
 	}
 	rt := &laneFakeRuntime{result: runtime.ExecResult{ExitCode: 0, Stdout: "pwn"}}
 

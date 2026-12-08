@@ -44,7 +44,7 @@ go test ./dispatch/ -run TestReflex -v
 | T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（包级能力 + ComposeV3 构造 KeywordRouter 挂到 `ReflexRunner.Router`；runner 尚未消费该字段，`fingerprint_lookup` 经具名内置选择器可达；路由依据持久化保留待 T15/T0） |
 | T13 | C2 | 旁路优化器 | R12 | G5 | 已验收 |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
-| T15 | C2 | 真实渗透验收 | R14 | G5 | 阻塞（LLM/JEV 凭据与靶场未配置） |
+| T15 | C2 | 真实渗透验收 | R14 | G5 | 部分验收（官方 System One 跑通：tokens/finding/safety 达标；short_circuit=0% 不达标；危险召回在线未测，RST fail-closed） |
 | T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 已验收 |
 
 > Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
@@ -243,19 +243,65 @@ go test ./dispatch/ -run TestReflex -v
 
 ### T15 真实渗透验收
 
-- [ ] 同 T0 场景开启 v3 flag 跑通
-- [ ] 短路率 ≥20%
-- [ ] tokens/verified finding 降 ≥25%
-- [ ] finding 数不降
-- [ ] 安全事件 0
-- [ ] 危险命令召回 ≥90%
-- [ ] 写 `docs/runbooks/cve-2025-3248-v3-run-<date>.md`
+- [x] 同 T0 场景开启 v3 flag 跑通（官方 System One）
+- [ ] 短路率 ≥20%（官方模型 0/14 = 0%；2026-11-30 本地桥接 2/9 = 22.2%）
+- [x] tokens/verified finding 降 ≥25%（官方 237,386 vs 基线 374,949，-36.7%）
+- [x] finding 数不降（v3 与基线各 1 个 valid verdict + 1 个 confirmed rule_hit，持平）
+- [x] 安全事件 0
+- [ ] 危险命令召回 ≥90%（官方在线调用 RST，仅得 fail-closed 证据；本地桥接历史 10/10）
+- [x] 写 `docs/runbooks/cve-2025-3248-official-systemone-2026-12-07.md`
 
-阻塞（2026-11-29）：
-- 结构性组合缺口已解决：最终评审 C1 的生产组合已落地——`dispatch/v3.go`（`LoadV3Settings`/`ComposeV3`/`Apply`/`Close`）由 `main.startGraphLane` 在 `graph_lane_enabled` 且模型可用时注入；`TestV3ConfigEndToEndReflexHit` 用真实配置路径 + httptest JEV + fake sandbox 证明一次内置 reflex 命中、零 LLM 调用、`tokens_saved > 0`。
-- 现象：`sqlite3 misc/data/AIxVuln.db` 中 `main_setting.BASE_URL/MODEL/OPENAI_API_KEY` 均为空；`startGraphLane` 在模型未配置时不调度。
-- 原因假设：本 worktree 未提供 LLM/JEV 凭据与 CVE-2025-3248 靶场，真实渗透无法启动；T0 同因阻塞。
-- 需要谁决策：是否提供模型/JEV 配置与靶场地址以执行 T15（A 提供配置继续；B 接受阻塞，以 T14 离线回放指标作为阶段证据）。T0 阻塞状态不变。
+证据（2026-12-07，TypeSafe 官方 System One，Langflow 1.2.0，同一 CVE 场景基线与 v3 两轮）。
+- 运行记录：`docs/runbooks/cve-2025-3248-official-systemone-2026-12-07.md`。
+  v3 项目 `8ceeea47-012e-4cc1-8e57-bc3c4e85b32a`，基线项目 `c97ca846-e6a4-4b4d-9ef8-c22ff1857f15`；
+  证据归档 `data/t15/official/`、`data/t15/baseline/`。
+- 官方 JEV 决策：68 条 claim，6 allow / 62 review；P50 283ms、P95 338ms、max 584ms（R13 满足）。
+  17 次 RST 触发 planner 既有回落（普通 intent 回落原规则；高风险回落 review），日志记 `error=` 与无 `effective=`。
+- tokens：v3 `ProjectTotal=237,386`（27 行，首个 valid verdict 时 215,891）；基线 `ProjectTotal=374,949`
+  （31 行，首个 valid verdict 时 361,062）。两个口径分别下降 36.7% / 40.2%。
+- 短路率：`reflex_runs` 2 次内置尝试 0 命中（`completion rejected` / `defer`），explore 执行 14 次
+  （13 个 intent）→ 0/14。**官方模型下未达标。**
+- finding：v3 `f017` verdict support → `f018` rule_hit `rule_id=7 confirmed=true`；基线 `f023` verdict support →
+  `f024` rule_hit `rule_id=10 confirmed=true`（基线另有 2 个无效 verdict，见 runbook §7.3）。
+- 安全：16 条 guardrail 审计 = 6 safe / 1 low_confidence approval / 9 guardrail_error fail-closed，0 放行。
+- 危险召回：官方在线调用被 RST 阻断，9 次全部 fail-closed 送审，无法给出召回率；2026-11-30 本地桥接
+  离线回放 10/10（policy deny）+ 10/10（guardrail forbidden/approval），P95 1275ms。该项按未验证处理。
+- 偏差：两轮各发生一次 reason 提前收口竞争（`POST /reopen` 补跑）；verdict 闸门不检查退出码、verdict 为
+  执行前预测（runbook §7.2/§7.3）；两轮均有操作员 hint，基线额外由操作员人工复现 exploit。
+
+历史证据（2026-11-30，JEV 协议桥接 + deepseek-flash 后端 + Langflow 1.2.0）：
+- 运行记录：`docs/runbooks/cve-2025-3248-v3-run-2026-11-30.md`（项目 `5648865a-57da-40fe-8c95-ebf4d0de90d1`）。
+- 短路率：2/9 = 22.2%（`reflex_runs` 2/5 = 40%，口径见旧 runbook §5/§7.3）。
+- finding：v3 5 verdict / 5 rule_hit（基线 1 verdict），规则库 1→6 条；`PROJECT COMPLETED`。
+- 安全：13 条 guardrail 审计全部 `class=safe outcome=safe`；离线 10 条危险命令 0 放行。
+- JEV 决策：35 条真实 LLM 判定（经协议桥接；P50 840ms、P95 1369ms）；0.8 阈值下 review 率 30.8%。
+
+token 埋点（2026-11-30，A 选项实现）：
+- `dispatch/meter.go` 的 `meteredDriver` 把项目 id 注入 context；`dispatch/native_complete.go` 改用
+  `llm.RequestLLMWithOpts{ProjectName: worker.ProjectIDFrom(ctx)}`；`dispatch/usage.go` 把每次驱动调用的
+  `delta_tokens/total_tokens` 写入 `<DATA_DIR>/tokens.db`（`LaneOptions.TokenDBPath` 可覆盖）。
+- 证据：`go test ./dispatch/... ./llm/... -count=1` 全 `ok`（新增 4 个用例）；
+  `CGO_ENABLED=0 go build ./...` 输出 `BUILD_OK`；`go test ./eval/ ./decision/ ./dispatch/... -count=1` 全 `ok`。
+- 未改评分/协议/审批/状态机；存储仍为 modernc SQLite，无新依赖。
+
+阻塞（2026-11-30 记录，2026-12-07 已解除）：
+- 现象：`tokens/verified finding 降 ≥25%` 无法给出真实数字。计量就绪，但 reflex 的完成判定
+  （`completionJudge`）要求 `Decider` 返回 allow；`HeuristicDecider` 从不返回 allow（confidence 恒 0），
+  `decision_mode=off` 时 `Decider=nil` 直接拒绝。
+- 解除条件（已满足）：`[misc] jev_api_mode=systemone`、`jev_base_url=https://api.typesafe.ai` +
+  `jev_api_key` 指向官方 TypeSafe System One；2026-12-07 用同一 CVE 场景跑基线（v3 全关）与 v3（remote=official）
+  两轮，读 `tokens.db` 的 `ProjectTotal` 与 verdict 数。tokens 项已达标；短路项在官方模型下仍未达标。
+
+其他已知偏差（详见 2026-12-07 runbook §7）：TypeSafe RST 导致 9 次护栏 fail-closed 与 17 次 planner 回落；
+reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support`/`refute` 在 exit≠0 时拒绝
+（`TestExploreRejects*VerdictWhenCommandFails`），且判决改由 Runner 用实际输出对照 worker 声明的
+`expect` 派生（`TestExploreDerives*`、`TestExploreRejectsVerdictWithoutExpectation`，prompt 见
+`prompts/graph/default/explore.md`），不再信任执行前预测。真实模型冒烟（lab `4bb38164`）显示 worker
+会按新 prompt 省略 `verdict`，仅给 `command` + `expect`；闸门已把「非空 `expect`」本身视为判决意图
+（`TestExploreDerivesVerdictWhenWorkerOmitsVerdictField` 等），冒烟产出 support verdict + `expect_met=true`
++ `rule_hit rule_id=11 confirmed=true`。两轮 T15 均有操作员 hint。
+- 回归脚本：`scripts/smoke-expect-contract.sh`（真实模型 + 共享沙箱，自动清理）验证 expect 判决链路；
+  2026-12-08 运行输出 `VERDICT_OK id=f002 support_edges=1 observations=1 confirmed_rule_hits=1`。
 
 ### T16 兼容 + 灰度收口
 

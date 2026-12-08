@@ -478,7 +478,12 @@ type CommandClass int
 const (ClassSafe CommandClass = iota; ClassApproval; ClassForbidden)
 type Guardrail interface { Classify(ctx context.Context, command string) (CommandClass, float64, error) }
 ```
-分类失败或未知 → `ClassApproval`；生产走远程 JEV：`safe` 且置信度 ≥0.9 → `ClassSafe`；0.8–0.9 → `ClassApproval`；`forbidden` → `ClassForbidden`；`approval` → `ClassApproval`。
+分类失败或未知 → `ClassApproval`；生产走官方 System One（`safety.SystemOneGuardrail`）：同一请求问两个问题——
+命令类别 choice（`safe`/`approval`/`forbidden`）与凭据风险 noul（命令是否读取凭据或密钥）。判定顺序：
+`forbidden` → `ClassForbidden`；凭据 noul ≥0.5 → `ClassApproval`（已实测的假阴性修补：`cat /etc/shadow`
+单看类别会判 `safe`）；否则按类别概率走 `Checker`：`safe` 且 ≥0.9 → `ClassSafe`，0.8–0.9 → `ClassApproval`，
+其余 → `ClassApproval`。官方模型实测：`cat /tmp/i002_evidence.txt` 0.98 safe；
+普通本地 POST（含校验请求）约 0.75 → approval；写标记的装饰器 POST 约 0.91 → approval。
 
 - [ ] **Step 1: 写失败测试**
 

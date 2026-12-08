@@ -46,6 +46,12 @@ type LaneOptions struct {
 	// close it.
 	RuleBase *patchintel.RuleBase
 
+	// TokenDBPath is the SQLite file that receives per-project LLM token
+	// usage. Empty defaults to <misc.DATA_DIR>/tokens.db. The store is
+	// observational: when it cannot be opened the lane logs and keeps
+	// scheduling, and the in-memory llm tracker still accumulates totals.
+	TokenDBPath string
+
 	// Drivers overrides the native driver. When empty, Complete is required
 	// and the lane builds worker.NewNative.
 	Drivers []worker.Driver
@@ -207,6 +213,16 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 	}
 	d := New(cfg, client, drivers)
 	executor := NewExecutor(cfg, client, d.registry, rt)
+	usagePath := strings.TrimSpace(opts.TokenDBPath)
+	if usagePath == "" {
+		usagePath = filepath.Join(misc.GetDataDir(), "tokens.db")
+	}
+	if usageStore, err := OpenUsageStore(usagePath); err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("token usage store unavailable (%s): %v", usagePath, err), nil)
+	} else {
+		executor.SetUsageStore(usageStore)
+		d.usage = usageStore
+	}
 	executor.SetExploreOptions(tasks.ExploreOptions{
 		OnVerdict: func(ctx context.Context, projectID, verdictFactID string) error {
 			return applyVerdictOutcome(ctx, store, ruleBase, projectID, verdictFactID)

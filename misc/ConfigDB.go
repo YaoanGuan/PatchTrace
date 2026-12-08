@@ -53,8 +53,16 @@ var allDefaults = []configDefault{
 	// jev_* configure the remote JEV judge used by the remote decision mode.
 	{Section: "misc", Key: "jev_base_url", Value: ""},
 	{Section: "misc", Key: "jev_api_key", Value: ""},
+	// jev_api_mode selects the wire contract: bridge (local /v1/judge) or
+	// systemone (official TypeSafe /v1/systemone). jev_model names the official
+	// model; the bridge ignores it.
+	{Section: "misc", Key: "jev_api_mode", Value: "bridge"},
+	{Section: "misc", Key: "jev_model", Value: "jev-latest"},
 	{Section: "misc", Key: "jev_allow_threshold", Value: "0.9"},
 	{Section: "misc", Key: "jev_review_threshold", Value: "0.8"},
+	// jev_timeout_ms bounds one remote judge call. The client's built-in 1s
+	// default fits httptest fakes; a real model judge needs several seconds.
+	{Section: "misc", Key: "jev_timeout_ms", Value: "10000"},
 	// reflex_enabled gates the learned-shortcut closed loop.
 	{Section: "misc", Key: "reflex_enabled", Value: "false"},
 	// reflex_generate_threshold / reflex_sample_rate：已定义；车道接线待 T15/T0。

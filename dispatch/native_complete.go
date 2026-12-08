@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"AIxVuln/dispatch/worker"
 	"AIxVuln/llm"
 	"AIxVuln/misc"
 )
@@ -32,9 +33,11 @@ func NativeComplete(section string) (func(ctx context.Context, prompt string) (s
 		return nil, fmt.Errorf("dispatch: native completion: llm client is not configured for section %q", section)
 	}
 	return func(ctx context.Context, prompt string) (string, error) {
-		resp, err := llm.RequestLLM(client, ctx, model, []llm.Message{
+		// The executor's metered driver puts the graph project id on the
+		// context, so the llm package attributes this call to that project.
+		resp, err := llm.RequestLLMWithOpts(client, ctx, model, []llm.Message{
 			{Role: llm.RoleUser, Content: prompt},
-		}, nil)
+		}, nil, llm.RequestLLMOpts{ProjectName: worker.ProjectIDFrom(ctx)})
 		if err != nil {
 			return "", fmt.Errorf("dispatch: native completion: %w", err)
 		}

@@ -6,6 +6,7 @@ import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { Textarea } from './components/ui/textarea';
 import { ScrollArea } from './components/ui/scroll-area';
+import GraphCanvas from './GraphCanvas';
 
 // GraphPanel drives the whole graph protocol exposed by the graph lane under
 // /api/graph: projects, hints, intents (claim/heartbeat/release/conclude),
@@ -991,6 +992,20 @@ export default function GraphPanel({ baseURL, authHeader, initialProjectId, init
                                                 </Button>
                                             </div>
                                         ) : null}
+                                    </div>
+
+                                    <div className="rounded-lg border border-border bg-background/20 p-4">
+                                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                            <SectionTitle count={snapshot.nodes.length}>溯源图</SectionTitle>
+                                            <span className="text-[11px] text-muted-foreground">左 → 右：origin · 补丁 · 利用思路 · 观测 · 判决</span>
+                                        </div>
+                                        <GraphCanvas
+                                            nodes={snapshot.nodes}
+                                            edges={edges}
+                                            highlightIds={chain ? new Set(chain.map(n => n.id)) : undefined}
+                                            selectedId={chain && chain.length > 0 ? chain[chain.length - 1].id : undefined}
+                                            onSelect={id => void loadChain(id)}
+                                        />
                                     </div>
 
                                     <div className="rounded-lg border border-border bg-background/20 p-4">

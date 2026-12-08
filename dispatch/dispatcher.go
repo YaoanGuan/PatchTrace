@@ -50,6 +50,8 @@ type Dispatcher struct {
 	ownsStore    bool
 	ruleBase     *patchintel.RuleBase
 	ownsRuleBase bool
+	// usage is the lane-owned token usage store, opened by StartLane.
+	usage *UsageStore
 
 	stateMu    sync.Mutex
 	lastReason map[string]lastReason
@@ -129,6 +131,9 @@ func (d *Dispatcher) Close() error {
 	}
 	if d.ownsRuleBase && d.ruleBase != nil {
 		errs = append(errs, d.ruleBase.Close())
+	}
+	if d.usage != nil {
+		errs = append(errs, d.usage.Close())
 	}
 	return errors.Join(errs...)
 }

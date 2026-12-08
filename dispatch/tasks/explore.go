@@ -229,9 +229,17 @@ func runExplore(ctx context.Context, c graphserver.Client, d worker.Driver, rt r
 	// R10: a verdict is only evidence when a sandbox execution actually ran.
 	// The command must be present, a runtime must be available, and the
 	// execution must have been attempted without a transport error and without
-	// ExecResult.Err. A non-zero exit code still counts: the command ran, so
-	// it observed something. Otherwise the verdict fields are discarded.
+	// ExecResult.Err. A non-zero exit code still counts as an observation: the
+	// command ran and its output is recorded. A verdict, however, rests on the
+	// command succeeding: a support/refute claim from a failed execution
+	// observed nothing, so the verdict is rejected (not silently flipped).
+	//
+	// The verdict itself is derived after execution: the worker declares an
+	// expect block, and the Runner checks it against the actual stdout/stderr.
+	// A verdict without a checkable expectation is a pre-execution prediction
+	// and is rejected.
 	sandboxObserved := false
+	var sandboxResult runtime.ExecResult
 	if verify != nil && rt != nil {
 		execResult, execErr := rt.Exec(ctx, p.ID, runtime.ExecRequest{
 			Command: verify.Command,
@@ -243,6 +251,7 @@ func runExplore(ctx context.Context, c graphserver.Client, d worker.Driver, rt r
 			conclusion += "\n\n" + exploreVerificationFailure(verify, err)
 		} else {
 			sandboxObserved = true
+			sandboxResult = execResult
 			conclusion += "\n\n" + exploreVerificationSuccess(verify, execResult)
 			evidenceRef = exploreVerificationEvidenceRef(verify, execResult)
 		}
@@ -256,6 +265,49 @@ func runExplore(ctx context.Context, c graphserver.Client, d worker.Driver, rt r
 		verdictRaw = ""
 		payload = nil
 	}
+	var verdictRejectErr error
+	if sandboxObserved && payload != nil {
+		// The verdict field is optional: the worker contract lets the prompt
+		// ask for a command and an expectation and leave the prediction out.
+		// A declared expectation is therefore a verdict attempt on its own.
+		verdictValue := strings.TrimSpace(payload.Data.Verdict)
+		verdictAttempt := verdictValue == "support" || verdictValue == "refute" ||
+			(verdictValue == "" && !payload.Data.Expect.empty())
+		if verdictAttempt && sandboxResult.ExitCode != 0 {
+			label := verdictValue
+			if label == "" {
+				label = "expectation-derived"
+			}
+			verdictRejectErr = fmt.Errorf(
+				"explore: %s verdict rejected: sandbox command %q exited %d (a verdict needs a successful execution)",
+				label, verify.Command, sandboxResult.ExitCode)
+			misc.Warn("dispatch.tasks", verdictRejectErr.Error(), nil)
+			verdictRaw = ""
+			payload = nil
+		} else if verdictAttempt {
+			if payload.Data.Expect.empty() {
+				verdictRejectErr = fmt.Errorf(
+					"explore: %s verdict rejected: missing expect block (a verdict needs a machine-checkable expectation)",
+					verdictValue)
+				misc.Warn("dispatch.tasks", verdictRejectErr.Error(), nil)
+				verdictRaw = ""
+				payload = nil
+			} else {
+				met := payload.Data.Expect.meets(sandboxResult)
+				derived := "refute"
+				if met {
+					derived = "support"
+				}
+				if derived != verdictValue {
+					misc.Warn("dispatch.tasks", fmt.Sprintf(
+						"explore: verdict derived from expectation: worker=%s derived=%s intent=%s",
+						verdictValue, derived, intentID), nil)
+					payload.Data.Verdict = derived
+				}
+				evidenceRef += fmt.Sprintf("; expect_met=%t", met)
+			}
+		}
+	}
 
 	writeCtx, cancelWrite := exploreGraphWriteContext(ctx)
 	observation, _, concludeErr := c.ConcludeIntent(writeCtx, p.ID, intentID, workerName, conclusion, exploreObservationType)
@@ -265,6 +317,9 @@ func runExplore(ctx context.Context, c graphserver.Client, d worker.Driver, rt r
 	}
 	concluded = true
 
+	if verdictRejectErr != nil {
+		return errors.Join(verifyErr, verdictRejectErr)
+	}
 	if verdictRaw == "" {
 		return verifyErr
 	}
@@ -493,15 +548,55 @@ func explorePrompt(template, graphYAML, intentID, intentDescription string) (str
 }
 
 // exploreResultPayload is the optional R9/R10 section of the explore result:
-// the sandbox command to run, and the evidence verdict it supports.
+// the sandbox command to run, the machine-checkable expectation that would
+// make the command evidence (expect), and the evidence reference.
+//
+// The verdict is derived from the expectation and the actual execution by the
+// Runner; the worker's verdict field is only a pre-execution prediction and is
+// overwritten after the sandbox result is known.
 type exploreResultPayload struct {
 	Data struct {
-		Command     string `json:"command"`
-		Workdir     string `json:"workdir"`
-		Verdict     string `json:"verdict"`
-		EvidenceRef string `json:"evidence_ref"`
-		Target      string `json:"target"`
+		Command     string              `json:"command"`
+		Workdir     string              `json:"workdir"`
+		Verdict     string              `json:"verdict"`
+		Expect      *exploreExpectation `json:"expect"`
+		EvidenceRef string              `json:"evidence_ref"`
+		Target      string              `json:"target"`
 	} `json:"data"`
+}
+
+// exploreExpectation is what the worker declares the successful command must
+// show for the intent to be supported. Every non-zero field must match the
+// actual ExecResult for the expectation to hold.
+type exploreExpectation struct {
+	Exit           *int   `json:"exit"`
+	StdoutContains string `json:"stdout_contains"`
+	StderrContains string `json:"stderr_contains"`
+}
+
+// empty reports whether the expectation declares no checkable criterion. An
+// empty block cannot distinguish support from refute, so it is treated as a
+// missing expectation.
+func (e *exploreExpectation) empty() bool {
+	return e == nil || (e.Exit == nil && e.StdoutContains == "" && e.StderrContains == "")
+}
+
+// meets reports whether the expectation holds for the actual execution. A nil
+// or empty expectation is never met: a verdict needs a checkable criterion.
+func (e *exploreExpectation) meets(result runtime.ExecResult) bool {
+	if e.empty() {
+		return false
+	}
+	if e.Exit != nil && result.ExitCode != *e.Exit {
+		return false
+	}
+	if e.StdoutContains != "" && !strings.Contains(result.Stdout, e.StdoutContains) {
+		return false
+	}
+	if e.StderrContains != "" && !strings.Contains(result.Stderr, e.StderrContains) {
+		return false
+	}
+	return true
 }
 
 var exploreFenceRE = regexp.MustCompile("(?is)```(?:json)?\\s*(.*?)```")

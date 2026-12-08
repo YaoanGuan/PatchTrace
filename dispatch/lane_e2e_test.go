@@ -100,7 +100,7 @@ func TestLaneOfflineEndToEnd(t *testing.T) {
 				Accepted:    true,
 				Description: "沙箱确认输入可到达 eval 入口",
 				Raw: `{"accepted":true,"data":{"description":"沙箱确认输入可到达 eval 入口",` +
-					`"command":"true","verdict":"support","evidence_ref":"file:///tmp/e2e.log"}}`,
+					`"command":"true","verdict":"support","expect":{"exit":0},"evidence_ref":"file:///tmp/e2e.log"}}`,
 			}, nil
 		case worker.TaskReason:
 			nodes, err := store.Nodes(ctx, project.ID)

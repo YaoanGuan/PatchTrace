@@ -358,7 +358,7 @@ func TestExploreRunsSandboxVerification(t *testing.T) {
 		supportsConclude: true,
 		execute: func(context.Context, worker.Task) (worker.Result, error) {
 			return acceptedResult("已验证输入可到达 eval 入口",
-				`{"accepted":true,"data":{"description":"已验证输入可到达 eval 入口","command":"curl -s http://target/x","workdir":"/workspace/src","verdict":"support"}}`), nil
+				`{"accepted":true,"data":{"description":"已验证输入可到达 eval 入口","command":"curl -s http://target/x","workdir":"/workspace/src","verdict":"support","expect":{"exit":0,"stdout_contains":"eval sink reached"}}}`), nil
 		},
 	}
 	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
@@ -681,7 +681,7 @@ func TestExploreVerdictWriteUsesDetachedContext(t *testing.T) {
 		supportsConclude: true,
 		execute: func(ctx context.Context, _ worker.Task) (worker.Result, error) {
 			return acceptedResult("结论成立",
-				`{"accepted":true,"data":{"description":"结论成立","command":"true","verdict":"support"}}`), nil
+				`{"accepted":true,"data":{"description":"结论成立","command":"true","verdict":"support","expect":{"exit":0}}}`), nil
 		},
 	}
 	parent, cancel := context.WithCancel(context.Background())
@@ -960,7 +960,7 @@ func TestExploreVerdictUsesExplicitTarget(t *testing.T) {
 		supportsConclude: true,
 		execute: func(context.Context, worker.Task) (worker.Result, error) {
 			return acceptedResult(description,
-				`{"accepted":true,"data":{"description":"沙箱命令复现了漏洞","command":"cat run.log","verdict":"support","evidence_ref":"file:///tmp/run.log","target":"f001"}}`), nil
+				`{"accepted":true,"data":{"description":"沙箱命令复现了漏洞","command":"cat run.log","verdict":"support","expect":{"exit":0},"evidence_ref":"file:///tmp/run.log","target":"f001"}}`), nil
 		},
 	}
 
@@ -994,7 +994,7 @@ func TestExploreVerdictDefaultsToExploredIntent(t *testing.T) {
 		supportsConclude: true,
 		execute: func(context.Context, worker.Task) (worker.Result, error) {
 			return acceptedResult("证据反驳了该方向",
-				`{"accepted":true,"data":{"description":"证据反驳了该方向","command":"curl -s http://target/nope","verdict":"refute"}}`), nil
+				`{"accepted":true,"data":{"description":"证据反驳了该方向","command":"curl -s http://target/nope","verdict":"refute","expect":{"stdout_contains":"connection refused"}}}`), nil
 		},
 	}
 
@@ -1017,7 +1017,7 @@ func TestExploreVerdictUnknownTargetFallsBackToIntent(t *testing.T) {
 		supportsConclude: true,
 		execute: func(context.Context, worker.Task) (worker.Result, error) {
 			return acceptedResult("证据支持该方向",
-				`{"accepted":true,"data":{"description":"证据支持该方向","command":"true","verdict":"support","target":"f999"}}`), nil
+				`{"accepted":true,"data":{"description":"证据支持该方向","command":"true","verdict":"support","expect":{"exit":0},"target":"f999"}}`), nil
 		},
 	}
 
@@ -1029,6 +1029,260 @@ func TestExploreVerdictUnknownTargetFallsBackToIntent(t *testing.T) {
 	}
 	if got := client.verdicts[0].TargetID; got != "i001" {
 		t.Fatalf("verdict target = %q, want the explored intent fallback", got)
+	}
+}
+
+// TestExploreRejectsSupportVerdictWhenCommandFails pins R10: a verdict is
+// evidence only when the sandbox command actually produced a result. A support
+// verdict rests on a command that exited non-zero, which observed nothing.
+func TestExploreRejectsSupportVerdictWhenCommandFails(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("证据支持该方向",
+				`{"accepted":true,"data":{"description":"证据支持该方向","command":"cat /tmp/i002_evidence.txt","workdir":"/tmp","verdict":"support"}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 1,
+		Stderr:   "cat: /tmp/i002_evidence.txt: No such file or directory",
+	}}
+
+	err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001")
+	if err == nil || !strings.Contains(err.Error(), "support verdict rejected") {
+		t.Fatalf("RunExplore err = %v, want a support-verdict rejection", err)
+	}
+	if len(client.concludes) != 1 {
+		t.Fatalf("the observation fact must be written before the verdict rejection, concludes=%d", len(client.concludes))
+	}
+	if len(client.verdicts) != 0 {
+		t.Fatalf("a support verdict from a failed command must not be written: %+v", client.verdicts)
+	}
+	if len(client.releases) != 0 {
+		t.Fatalf("a post-conclusion verdict rejection must not release: %+v", client.releases)
+	}
+}
+
+// TestExploreRejectsRefuteVerdictWhenCommandFails keeps the gate symmetric: a
+// failed command cannot refute a hypothesis either, because it observed
+// nothing. The intent still concludes with the objective observation.
+func TestExploreRejectsRefuteVerdictWhenCommandFails(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("证据反驳该方向",
+				`{"accepted":true,"data":{"description":"证据反驳该方向","command":"curl -f http://target/nope","verdict":"refute"}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 22,
+		Stdout:   "HTTP 404\n",
+	}}
+
+	err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001")
+	if err == nil || !strings.Contains(err.Error(), "refute verdict rejected") {
+		t.Fatalf("RunExplore err = %v, want a refute-verdict rejection", err)
+	}
+	if len(client.concludes) != 1 {
+		t.Fatalf("the observation fact must be written before the verdict rejection, concludes=%d", len(client.concludes))
+	}
+	if len(client.verdicts) != 0 {
+		t.Fatalf("a refute verdict from a failed command must not be written: %+v", client.verdicts)
+	}
+}
+
+// TestExploreDerivesSupportFromExpectationWhenWorkerPredictedRefute pins the
+// post-execution verdict: the code checks the machine-checkable expectation
+// against the real observation, so a wrong pre-execution prediction cannot
+// refute evidence that actually supports the intent (runbook §7.3 item 2).
+func TestExploreDerivesSupportFromExpectationWhenWorkerPredictedRefute(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("证据反驳该方向",
+				`{"accepted":true,"data":{"description":"证据反驳该方向","command":"cat /tmp/ev.txt","verdict":"refute","expect":{"exit":0,"stdout_contains":"PWNED_DECORATOR"}}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 0,
+		Stdout:   "marker=PWNED_DECORATOR\n",
+	}}
+
+	if err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001"); err != nil {
+		t.Fatalf("RunExplore: %v", err)
+	}
+	if len(client.verdicts) != 1 {
+		t.Fatalf("AddVerdict calls = %d, want 1", len(client.verdicts))
+	}
+	verdict := client.verdicts[0]
+	if verdict.Verdict != "support" {
+		t.Fatalf("verdict = %q, want support derived from the met expectation", verdict.Verdict)
+	}
+	if !strings.Contains(verdict.EvidenceRef, "expect_met=true") {
+		t.Fatalf("evidence ref = %q, want it to record expect_met=true", verdict.EvidenceRef)
+	}
+}
+
+// TestExploreDerivesRefuteWhenExpectationNotMet is the other direction: a
+// successful command that does not show the declared evidence refutes, even
+// if the worker predicted support.
+func TestExploreDerivesRefuteWhenExpectationNotMet(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("证据支持该方向",
+				`{"accepted":true,"data":{"description":"证据支持该方向","command":"cat /tmp/ev.txt","verdict":"support","expect":{"exit":0,"stdout_contains":"PWNED_DECORATOR"}}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 0,
+		Stdout:   "marker=absent\n",
+	}}
+
+	if err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001"); err != nil {
+		t.Fatalf("RunExplore: %v", err)
+	}
+	if len(client.verdicts) != 1 {
+		t.Fatalf("AddVerdict calls = %d, want 1", len(client.verdicts))
+	}
+	verdict := client.verdicts[0]
+	if verdict.Verdict != "refute" {
+		t.Fatalf("verdict = %q, want refute derived from the unmet expectation", verdict.Verdict)
+	}
+	if !strings.Contains(verdict.EvidenceRef, "expect_met=false") {
+		t.Fatalf("evidence ref = %q, want it to record expect_met=false", verdict.EvidenceRef)
+	}
+}
+
+// TestExploreDerivesVerdictWhenWorkerOmitsVerdictField pins the contract the
+// live smoke run exposed: the prompt tells the worker that the verdict field is
+// no longer needed, so a command plus a met expectation must still produce a
+// support verdict even when the worker leaves `verdict` out.
+func TestExploreDerivesVerdictWhenWorkerOmitsVerdictField(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("复核完成",
+				`{"accepted":true,"data":{"description":"复核完成","command":"cat /tmp/ev.txt","expect":{"exit":0,"stdout_contains":"SMOKE_EXPECT_OK"},"evidence_ref":"/tmp/ev.txt"}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 0,
+		Stdout:   "SMOKE_EXPECT_OK\n",
+	}}
+
+	if err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001"); err != nil {
+		t.Fatalf("RunExplore: %v", err)
+	}
+	if len(client.verdicts) != 1 {
+		t.Fatalf("AddVerdict calls = %d, want 1", len(client.verdicts))
+	}
+	verdict := client.verdicts[0]
+	if verdict.Verdict != "support" {
+		t.Fatalf("verdict = %q, want support derived from the met expectation", verdict.Verdict)
+	}
+	if !strings.Contains(verdict.EvidenceRef, "expect_met=true") {
+		t.Fatalf("evidence ref = %q, want it to record expect_met=true", verdict.EvidenceRef)
+	}
+}
+
+// TestExploreDerivesRefuteWhenWorkerOmitsVerdictField is the other direction:
+// the worker omits `verdict`, the command succeeds, but the declared evidence
+// is absent, so the derived verdict is refute.
+func TestExploreDerivesRefuteWhenWorkerOmitsVerdictField(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("复核完成",
+				`{"accepted":true,"data":{"description":"复核完成","command":"cat /tmp/ev.txt","expect":{"exit":0,"stdout_contains":"SMOKE_EXPECT_OK"}}}`), nil
+		},
+	}
+	rt := &fakeSandboxRuntime{result: runtime.ExecResult{
+		ExitCode: 0,
+		Stdout:   "marker=absent\n",
+	}}
+
+	if err := RunExplore(context.Background(), client, driver, rt, exploreProject(), "i001"); err != nil {
+		t.Fatalf("RunExplore: %v", err)
+	}
+	if len(client.verdicts) != 1 {
+		t.Fatalf("AddVerdict calls = %d, want 1", len(client.verdicts))
+	}
+	verdict := client.verdicts[0]
+	if verdict.Verdict != "refute" {
+		t.Fatalf("verdict = %q, want refute derived from the unmet expectation", verdict.Verdict)
+	}
+	if !strings.Contains(verdict.EvidenceRef, "expect_met=false") {
+		t.Fatalf("evidence ref = %q, want it to record expect_met=false", verdict.EvidenceRef)
+	}
+}
+
+// TestExploreRejectsVerdictWithoutExpectation fails closed: a verdict without
+// a machine-checkable expectation is a pre-execution prediction and must not
+// reach the rule base.
+func TestExploreRejectsVerdictWithoutExpectation(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("结论",
+				`{"accepted":true,"data":{"description":"结论","command":"true","verdict":"support"}}`), nil
+		},
+	}
+
+	err := RunExplore(context.Background(), client, driver, &fakeSandboxRuntime{}, exploreProject(), "i001")
+	if err == nil || !strings.Contains(err.Error(), "expect") {
+		t.Fatalf("RunExplore err = %v, want a missing-expectation rejection", err)
+	}
+	if len(client.concludes) != 1 {
+		t.Fatalf("the observation fact must be written before the verdict rejection, concludes=%d", len(client.concludes))
+	}
+	if len(client.verdicts) != 0 {
+		t.Fatalf("a verdict without an expectation must not be written: %+v", client.verdicts)
+	}
+}
+
+// TestExploreRejectsEmptyExpectation rejects an expect block that declares no
+// criterion: it cannot distinguish support from refute, so it is equivalent to
+// a missing expectation.
+func TestExploreRejectsEmptyExpectation(t *testing.T) {
+	exploreWorkdir(t)
+	client := newExploreClient()
+	driver := &fakeExploreDriver{
+		name:             "native-test",
+		supportsConclude: true,
+		execute: func(context.Context, worker.Task) (worker.Result, error) {
+			return acceptedResult("结论",
+				`{"accepted":true,"data":{"description":"结论","command":"true","verdict":"support","expect":{}}}`), nil
+		},
+	}
+
+	err := RunExplore(context.Background(), client, driver, &fakeSandboxRuntime{}, exploreProject(), "i001")
+	if err == nil || !strings.Contains(err.Error(), "expect") {
+		t.Fatalf("RunExplore err = %v, want an empty-expectation rejection", err)
+	}
+	if len(client.verdicts) != 0 {
+		t.Fatalf("an empty expectation must not produce a verdict: %+v", client.verdicts)
 	}
 }
 
@@ -1068,7 +1322,7 @@ func TestExploreVerdictWithoutWriterReturnsErrorAfterFact(t *testing.T) {
 		supportsConclude: true,
 		execute: func(context.Context, worker.Task) (worker.Result, error) {
 			return acceptedResult("结论",
-				`{"accepted":true,"data":{"description":"结论","command":"true","verdict":"support"}}`), nil
+				`{"accepted":true,"data":{"description":"结论","command":"true","verdict":"support","expect":{"exit":0}}}`), nil
 		},
 	}
 

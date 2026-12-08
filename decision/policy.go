@@ -1,6 +1,9 @@
 package decision
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 // Verdict is the only output of the decision layer.
 type Verdict string
@@ -42,6 +45,12 @@ func (p Policy) thresholds() (allow, review float64) {
 // accept/allow/safe may allow only at or above the allow threshold; defer,
 // approval and unknown are always review. A noul result may allow only when
 // Bool is true at or above the allow threshold, so Bool=false can never allow.
+//
+// A score judgment is gated on its score instead of its concentration: the
+// official System One answer carries the expected level as Score and a low
+// Confidence for spread-out distributions, and the level is the calibrated
+// answer code should decide on. A score outside [0,1] is not comparable to the
+// [0,1] thresholds and falls back to confidence, which fails closed.
 func (p Policy) Decide(r Result) Verdict {
 	allow, _ := p.thresholds()
 	choice := strings.ToLower(strings.TrimSpace(r.Choice))
@@ -50,7 +59,7 @@ func (p Policy) Decide(r Result) Verdict {
 	case "deny", "forbidden":
 		return VerdictDeny
 	case "accept", "allow", "safe":
-		if r.Confidence >= allow {
+		if p.gateValue(r) >= allow {
 			return VerdictAllow
 		}
 		return VerdictReview
@@ -58,7 +67,7 @@ func (p Policy) Decide(r Result) Verdict {
 		return VerdictReview
 	case "":
 		// noul judgment: only an explicit true may allow; false fails closed.
-		if r.Bool && r.Confidence >= allow {
+		if r.Bool && p.gateValue(r) >= allow {
 			return VerdictAllow
 		}
 		return VerdictReview
@@ -66,6 +75,20 @@ func (p Policy) Decide(r Result) Verdict {
 		// An unrecognized label is not trustworthy; fail closed.
 		return VerdictReview
 	}
+}
+
+// gateValue is the calibrated value the allow threshold applies to.
+func (p Policy) gateValue(r Result) float64 {
+	if r.Scored {
+		// A score is an expected level mapped from a small integer scale; its
+		// floating-point tail (8.1/9 = 0.8999999999999999) must not decide a
+		// boundary comparison against 0.9.
+		score := math.Round(r.Score*1e6) / 1e6
+		if score >= 0 && score <= 1 {
+			return score
+		}
+	}
+	return r.Confidence
 }
 
 // DecideGuardrail is the command-guardrail variant. forbidden always denies;

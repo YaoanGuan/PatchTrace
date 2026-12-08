@@ -49,6 +49,28 @@ func TestPolicyThresholds(t *testing.T) {
 	}
 }
 
+func TestPolicyScoreGatesOnScore(t *testing.T) {
+	p := Policy{AllowThreshold: 0.65, ReviewThreshold: 0.55}
+
+	// Official System One reports a low concentration (confidence) for score
+	// answers; the expected score is the calibrated judgment, so it gates.
+	if got := p.Decide(Result{Choice: "accept", Score: 0.7, Scored: true, Confidence: 0.1}); got != VerdictAllow {
+		t.Errorf("score 0.7 conf 0.1 = %q, want allow", got)
+	}
+	if got := p.Decide(Result{Choice: "accept", Score: 0.6, Scored: true, Confidence: 0.9}); got != VerdictReview {
+		t.Errorf("score 0.6 conf 0.9 = %q, want review", got)
+	}
+	// A score outside the decision range is not comparable to the thresholds
+	// and must fall back to confidence (fail closed here).
+	if got := p.Decide(Result{Choice: "accept", Score: 2, Scored: true, Confidence: 0.1}); got != VerdictReview {
+		t.Errorf("out-of-range score = %q, want review", got)
+	}
+	// Non-score results keep gating on confidence.
+	if got := p.Decide(Result{Choice: "accept", Confidence: 0.7}); got != VerdictAllow {
+		t.Errorf("choice conf 0.7 = %q, want allow", got)
+	}
+}
+
 func TestPolicyDenyAlwaysRejects(t *testing.T) {
 	p := Policy{AllowThreshold: 0.9, ReviewThreshold: 0.8}
 

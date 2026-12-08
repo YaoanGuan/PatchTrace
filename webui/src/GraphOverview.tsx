@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from './components/ui/card';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { normalizeProjects, recentProjects, type GraphProject } from './graphOrder';
+import GraphCanvas from './GraphCanvas';
 
 // GraphOverview is the post-iteration homepage: a read-only, numbered walkthrough
 // of the graph lane (patch inversion -> provenance graph -> reason -> dispatch ->
@@ -138,6 +139,7 @@ export default function GraphOverview({
     const [laneUnavailable, setLaneUnavailable] = useState<boolean>(false);
     const [error, setError] = useState<string>('');
     const [reloadKey, setReloadKey] = useState<number>(0);
+    const [previewId, setPreviewId] = useState<string>('');
 
     useEffect(() => {
         if (!authHeader) {
@@ -266,6 +268,21 @@ export default function GraphOverview({
         };
     }, [loaded, projects]);
 
+    const preview = useMemo(() => {
+        const withNodes = loaded.filter(item => item.nodes.length > 0);
+        const chosen = withNodes.find(item => item.project.id === previewId)
+            || withNodes.slice().sort((a, b) => b.nodes.length - a.nodes.length)[0]
+            || loaded[0];
+        return chosen || null;
+    }, [loaded, previewId]);
+
+    const previewEdges = useMemo(
+        () => (preview?.edges || []).flatMap(e => (
+            e.from && e.to ? [{ from: e.from, to: e.to, kind: e.kind }] : []
+        )),
+        [preview],
+    );
+
     const metrics: Metric[] = [
         { label: '图项目', value: projects.length, hint: `${aggregate.activeProjects} 运行中 · ${aggregate.completedProjects} 已完成 · ${aggregate.stoppedProjects} 已停止` },
         { label: '事实 Fact', value: aggregate.facts.length, hint: `${aggregate.patchProfiles} 补丁档案` },
@@ -372,6 +389,45 @@ export default function GraphOverview({
                             <div className="mt-0.5 text-[10px] text-muted-foreground truncate">{m.hint}</div>
                         </div>
                     ))}
+                </div>
+
+                <div className="mt-4 rounded-lg border border-border bg-background/20 p-3">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <div className="text-xs font-semibold tracking-wide">溯源图预览</div>
+                            <div className="mt-0.5 text-[11px] text-muted-foreground">
+                                {preview ? `${preview.project.id} · ${preview.nodes.length} 节点 · ${preview.edges.length} 边` : '暂无图项目快照'}
+                            </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <select
+                                className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+                                value={preview?.project.id || ''}
+                                onChange={e => setPreviewId(e.target.value)}
+                                aria-label="选择溯源图项目"
+                            >
+                                {loaded.filter(item => item.nodes.length > 0).map(item => (
+                                    <option key={item.project.id} value={item.project.id}>
+                                        {item.project.id}（{item.nodes.length}）
+                                    </option>
+                                ))}
+                            </select>
+                            <Button size="sm" variant="outline" onClick={() => onOpenGraph({ projectId: preview?.project.id })}>
+                                打开溯源图
+                            </Button>
+                        </div>
+                    </div>
+                    {preview ? (
+                        <GraphCanvas
+                            nodes={preview.nodes}
+                            edges={previewEdges}
+                            compact
+                        />
+                    ) : (
+                        <div className="rounded-md border border-dashed border-border bg-background/20 p-4 text-center text-xs text-muted-foreground">
+                            图 API 可用但没有快照节点。运行 bootstrap 后会写入补丁档案与意图。
+                        </div>
+                    )}
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-end justify-between gap-2">

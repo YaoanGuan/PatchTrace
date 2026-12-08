@@ -17,6 +17,7 @@ import (
 	"AIxVuln/dispatch/worker"
 	"AIxVuln/graph"
 	"AIxVuln/misc"
+	"AIxVuln/safety"
 )
 
 // setV3Config writes one [misc] key and restores the previous value on cleanup.
@@ -38,8 +39,11 @@ func resetV3Config(t *testing.T) {
 	setV3Config(t, "decision_mode", "off")
 	setV3Config(t, "jev_base_url", "")
 	setV3Config(t, "jev_api_key", "")
+	setV3Config(t, "jev_api_mode", "bridge")
+	setV3Config(t, "jev_model", "jev-latest")
 	setV3Config(t, "jev_allow_threshold", "0.9")
 	setV3Config(t, "jev_review_threshold", "0.8")
+	setV3Config(t, "jev_timeout_ms", "10000")
 	setV3Config(t, "reflex_enabled", "false")
 	setV3Config(t, "reflex_generate_threshold", "3")
 	setV3Config(t, "reflex_sample_rate", "0.1")
@@ -60,6 +64,12 @@ func TestLoadV3Settings(t *testing.T) {
 	if defaults.AllowThreshold != 0.9 || defaults.ReviewThreshold != 0.8 {
 		t.Fatalf("thresholds = %v/%v, want 0.9/0.8", defaults.AllowThreshold, defaults.ReviewThreshold)
 	}
+	if defaults.JEVTimeoutMS != v3DefaultJevTimeoutMS {
+		t.Fatalf("jev_timeout_ms = %d, want %d", defaults.JEVTimeoutMS, v3DefaultJevTimeoutMS)
+	}
+	if defaults.JEVAPIMode != "bridge" || defaults.JEVModel != "jev-latest" {
+		t.Fatalf("jev api defaults = %q/%q, want bridge/jev-latest", defaults.JEVAPIMode, defaults.JEVModel)
+	}
 	if defaults.GenerateThreshold != 3 || defaults.SampleRate != 0.1 || defaults.EngagementMode != "validation" {
 		t.Fatalf("reserved defaults = %+v", defaults)
 	}
@@ -67,8 +77,11 @@ func TestLoadV3Settings(t *testing.T) {
 	setV3Config(t, "decision_mode", "remote")
 	setV3Config(t, "jev_base_url", "http://jev.test")
 	setV3Config(t, "jev_api_key", "k")
+	setV3Config(t, "jev_api_mode", "systemone")
+	setV3Config(t, "jev_model", "jev-preview")
 	setV3Config(t, "jev_allow_threshold", "0.95")
 	setV3Config(t, "jev_review_threshold", "0.85")
+	setV3Config(t, "jev_timeout_ms", "12000")
 	setV3Config(t, "reflex_enabled", "true")
 	setV3Config(t, "guardrail_enabled", "true")
 	setV3Config(t, "fingerprint_router", "true")
@@ -80,6 +93,12 @@ func TestLoadV3Settings(t *testing.T) {
 	if overrides.AllowThreshold != 0.95 || overrides.ReviewThreshold != 0.85 {
 		t.Fatalf("thresholds = %v/%v", overrides.AllowThreshold, overrides.ReviewThreshold)
 	}
+	if overrides.JEVTimeoutMS != 12000 {
+		t.Fatalf("jev_timeout_ms = %d, want 12000", overrides.JEVTimeoutMS)
+	}
+	if overrides.JEVAPIMode != "systemone" || overrides.JEVModel != "jev-preview" {
+		t.Fatalf("jev api = %q/%q, want systemone/jev-preview", overrides.JEVAPIMode, overrides.JEVModel)
+	}
 	if !overrides.ReflexEnabled || !overrides.GuardrailEnabled || !overrides.FingerprintRouter {
 		t.Fatalf("flags = %+v, want all on", overrides)
 	}
@@ -87,9 +106,11 @@ func TestLoadV3Settings(t *testing.T) {
 	setV3Config(t, "decision_mode", "bogus")
 	setV3Config(t, "jev_allow_threshold", "not-a-number")
 	setV3Config(t, "jev_review_threshold", "not-a-number")
+	setV3Config(t, "jev_timeout_ms", "0")
 	setV3Config(t, "reflex_enabled", "maybe")
 	setV3Config(t, "reflex_generate_threshold", "x")
 	setV3Config(t, "reflex_sample_rate", "y")
+	setV3Config(t, "jev_api_mode", "bogus")
 
 	invalid := LoadV3Settings()
 	if invalid.DecisionMode != "off" {
@@ -98,11 +119,84 @@ func TestLoadV3Settings(t *testing.T) {
 	if invalid.AllowThreshold != 0.9 || invalid.ReviewThreshold != 0.8 {
 		t.Fatalf("invalid thresholds = %v/%v, want the defaults", invalid.AllowThreshold, invalid.ReviewThreshold)
 	}
+	if invalid.JEVTimeoutMS != v3DefaultJevTimeoutMS {
+		t.Fatalf("invalid jev_timeout_ms = %d, want %d", invalid.JEVTimeoutMS, v3DefaultJevTimeoutMS)
+	}
 	if invalid.ReflexEnabled {
 		t.Fatal("invalid bool must fall back to false")
 	}
+	if invalid.JEVAPIMode != "bridge" {
+		t.Fatalf("jev_api_mode = %q, want bridge for an unknown value", invalid.JEVAPIMode)
+	}
 	if invalid.GenerateThreshold != 3 || invalid.SampleRate != 0.1 {
 		t.Fatalf("invalid reserved = %+v, want defaults", invalid)
+	}
+}
+
+// TestComposeV3SetsJevTimeout pins that a remote decider composed from config
+// without an injected client gets the configured timeout instead of the
+// 1-second test default, which no real model judge can meet.
+func TestComposeV3SetsJevTimeout(t *testing.T) {
+	resetV3Config(t)
+	setV3Config(t, "decision_mode", "remote")
+	setV3Config(t, "jev_base_url", "http://jev.test")
+	setV3Config(t, "jev_timeout_ms", "12000")
+
+	components, err := ComposeV3(LoadV3Settings(), V3Deps{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("ComposeV3: %v", err)
+	}
+	t.Cleanup(func() { _ = components.Close() })
+
+	remote, ok := components.Decider.(decision.RemoteDecider)
+	if !ok {
+		t.Fatalf("decider = %T, want decision.RemoteDecider", components.Decider)
+	}
+	jev, ok := remote.Client.(*decision.JevClient)
+	if !ok {
+		t.Fatalf("client = %T, want *decision.JevClient", remote.Client)
+	}
+	if jev.HTTP == nil {
+		t.Fatal("remote client HTTP is nil; the 1s test default would time out a real judge")
+	}
+	if jev.HTTP.Timeout != 12*time.Second {
+		t.Fatalf("timeout = %v, want 12s", jev.HTTP.Timeout)
+	}
+}
+
+// TestComposeV3SystemOneBackend pins that jev_api_mode=systemone selects the
+// official /v1/systemone client and guardrail, with the configured model.
+func TestComposeV3SystemOneBackend(t *testing.T) {
+	resetV3Config(t)
+	setV3Config(t, "decision_mode", "remote")
+	setV3Config(t, "jev_base_url", "https://api.typesafe.ai")
+	setV3Config(t, "jev_api_key", "k")
+	setV3Config(t, "jev_api_mode", "systemone")
+	setV3Config(t, "jev_model", "jev-preview")
+	setV3Config(t, "guardrail_enabled", "true")
+
+	components, err := ComposeV3(LoadV3Settings(), V3Deps{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("ComposeV3: %v", err)
+	}
+	t.Cleanup(func() { _ = components.Close() })
+
+	remote, ok := components.Decider.(decision.RemoteDecider)
+	if !ok {
+		t.Fatalf("decider = %T, want decision.RemoteDecider", components.Decider)
+	}
+	client, ok := remote.Client.(*decision.SystemOneClient)
+	if !ok {
+		t.Fatalf("client = %T, want *decision.SystemOneClient", remote.Client)
+	}
+	if client.BaseURL != "https://api.typesafe.ai" || client.APIKey != "k" || client.Model != "jev-preview" {
+		t.Fatalf("client = %+v", client)
+	}
+	if client.HTTP == nil || client.HTTP.Timeout != 10*time.Second {
+		t.Fatalf("client HTTP = %+v, want a 10s configured timeout", client.HTTP)
+	}
+	if _, ok := components.Guardrail.(*safety.SystemOneGuardrail); !ok {
+		t.Fatalf("guardrail = %T, want *safety.SystemOneGuardrail", components.Guardrail)
 	}
 }
 

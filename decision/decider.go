@@ -21,10 +21,16 @@ type Decider interface {
 	Judge(ctx context.Context, claim Claim) (Result, error)
 }
 
+// JudgeClient is the wire-level judge contract shared by the local JEV bridge
+// client and the official TypeSafe System One client.
+type JudgeClient interface {
+	Judge(ctx context.Context, state map[string]any, questions []Question) ([]Answer, error)
+}
+
 // RemoteDecider is the production decider. It translates a Claim into a JEV
 // state + question request and normalizes the answer.
 type RemoteDecider struct {
-	Client *JevClient
+	Client JudgeClient
 }
 
 // Judge implements Decider.
@@ -159,6 +165,7 @@ func resultFromAnswer(claim Claim, judgment Judgment, answer Answer) (Result, er
 		}
 		result := Result{
 			Score:      answer.Score,
+			Scored:     true,
 			Confidence: answer.Confidence,
 		}
 		if claim.Point == PointPlan {

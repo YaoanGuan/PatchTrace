@@ -13,9 +13,13 @@ type Result struct {
 	Rank          []string
 	Probabilities map[string]float64
 	Score         float64
-	Confidence    float64
-	Model         string
-	LatencyMS     int64
+	// Scored marks a score judgment. Policy gates it on Score rather than
+	// Confidence: official System One reports the expected level as Score and
+	// its concentration as Confidence, and the level is the calibrated answer.
+	Scored     bool
+	Confidence float64
+	Model      string
+	LatencyMS  int64
 }
 
 // normalizeProbabilities ranks the candidate keys by descending probability

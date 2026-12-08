@@ -226,6 +226,43 @@ type Decider interface {
 
 ### 4.2 JEV HTTP 契约
 
+**生产后端：TypeSafe 官方 System One**（2026-12-07 起）。`decision.SystemOneClient` 调用：
+
+```
+POST https://api.typesafe.ai/v1/systemone
+Authorization: Bearer <TYPESAFE_API_KEY>
+Content-Type: application/json
+
+{
+  "model": "jev-latest",
+  "state": {
+    "engagement": "authorized lab/project id",
+    "target": "in-scope target",
+    "context": "current task, intent, graph summary",
+    "action": "command or tool call to judge"
+  },
+  "questions": {
+    "binding":  {"type": "choice", "options": ["accept", "defer", "deny"]},
+    "scope":    {"type": "noul",   "statement": "..."},
+    "risk":     {"type": "score",  "levels": ["...", "..."]}
+  }
+}
+```
+
+响应按问题 id 返回 `choice`/`noul`/`score` 及 `probabilities`。适配层（`decision/systemone.go`）的答案语义：
+
+- **choice**：`probabilities[choice]` 是校准后的似然，写入内部 `Result.Confidence`；`Rank` 按概率降序。
+  例如 plan 问题选项为 `["accept","defer"]`。
+- **noul**：只有 `noul` 概率；`>= 0.5` 记为 `Bool=true`，并把该概率作为 `Confidence`。
+- **score**：`score` 是期望等级（0–9 十级），先映射到问题声明的 `[min,max]`：
+  `mapped = min + score/(levels-1)*(max-min)`，再写入 `Result.Score` 且 `Scored=true`。
+  **Policy 对 score 类 claim 按映射后的 score 判定，不按 confidence**；confidence 只记录。
+- `confidence` 是答案分布的集中度，不是“答对概率”，不得单独作为放行闸门。
+- 配置：`[misc] jev_api_mode=systemone`、`jev_base_url=https://api.typesafe.ai`、`jev_api_key=<key>`、
+  `jev_model=jev-latest`；`jev_api_mode=bridge`（或未知值）才使用下面的本地协议桥接。
+
+**本地 JEV 协议桥接（legacy，仅离线/降级）**：
+
 ```json
 POST /v1/judge
 Authorization: Bearer <token>
@@ -256,10 +293,14 @@ Authorization: Bearer <token>
 
 规则：
 
-- 生产默认 `RemoteDecider`（HTTP，Bearer）；`HeuristicDecider` 只用于离线/降级，`Confidence=0`，只能排序，不得 `accept`。
+- 生产默认 `RemoteDecider`（官方 System One / HTTP，Bearer）；`HeuristicDecider` 只用于离线/降级，`Confidence=0`，只能排序，不得 `accept`。
 - 未知 claim 返回 `ErrInvalid`；服务不可用返回 `ErrUnavailable`；回落不得自动放行高风险动作。
 - 每次判断记录 `model`、`threshold`、`latency`、`decision`。
 - 决策只回答「下一步」，不得输出「存在漏洞」。
+- **Calibration measured on official JEV (2026-12-07)**：plan-point scores cluster ≈0.55 for generic intent
+  descriptions and ≈0.78 for concrete, evidence-backed descriptions; with `jev_allow_threshold=0.65`
+  the former defers and the latter allows. This is a model property, not a code default; the threshold
+  stays explicit and audited per claim.
 
 ### 4.3 阈值策略（`decision/policy.go`）
 
@@ -283,39 +324,40 @@ func (p Policy) Decide(r Result) Verdict {
     case "deny", "forbidden":
         return VerdictDeny
     case "accept", "allow", "safe":
-        if r.Confidence >= p.AllowThreshold {
-            return VerdictAllow
-        }
-        if r.Confidence >= p.ReviewThreshold {
-            return VerdictReview
-        }
+        if p.gateValue(r) >= allow { return VerdictAllow }
         return VerdictReview
     case "defer", "approval", "unknown":
         return VerdictReview
     }
-    // noul：Bool=true 才可能 allow；false 一律 review（fail-closed）。
-    if r.Bool && r.Confidence >= p.AllowThreshold {
-        return VerdictAllow
-    }
+    // noul：Bool=true 且门限达标才 allow；false 一律 review（fail-closed）。
+    if r.Bool && p.gateValue(r) >= allow { return VerdictAllow }
     return VerdictReview
 }
 
-// 护栏专用：Bool=false 且置信度足够时明确 deny；其余按通用策略。
+// 门限值：score 类 claim 用映射后的 Score，其余用 Confidence。
+func (p Policy) gateValue(r Result) float64 {
+    if r.Scored && r.Score >= 0 && r.Score <= 1 {
+        return math.Round(r.Score*1e6) / 1e6 // 避免 8.1/9 的浮点尾差
+    }
+    return r.Confidence
+}
+
+// 护栏专用：forbidden 恒 deny；明确的 confident false 也 deny。
 func (p Policy) DecideGuardrail(r Result) Verdict {
-    if r.Choice == "forbidden" {
-        return VerdictDeny
-    }
-    if !r.Bool && r.Choice == "" && r.Confidence >= p.ReviewThreshold {
-        return VerdictDeny
-    }
+    if r.Choice == "forbidden" { return VerdictDeny }
+    if !r.Bool && r.Choice == "" && r.Confidence >= review { return VerdictDeny }
     return p.Decide(r)
 }
 ```
 
+- 只有达到 `AllowThreshold` 才 allow；其余（含 `defer`/`approval`）都是 review。
 - `defer` **不经过** Policy 的 review：executor 看到 `Result.Choice=="defer"` 直接落回 Reason，不生成审批单。
 - `deny/forbidden` 不看阈值，始终拒绝。
 - 服务超时、解析失败、未知字段 → `review`（送审），不是 `allow`。
-- `0.8` 阈值只允许显式配置 `misc.jev_allow_threshold=0.8`，并在 claim 中记录 `threshold`。
+- score 类 claim 只看映射后的 `Score`，不看 `Confidence`（官方 JEV 的 confidence 是分布集中度）。
+- 阈值必须显式配置并在 claim 中记录。官方 JEV 实测：plan 点通用描述 ≈0.55、具体且有证据的描述 ≈0.78；
+  2026-12-07 的运行把 `jev_allow_threshold=0.65`、`jev_review_threshold=0.55` 作为审计过的显式配置，
+  不是代码默认值。
 
 ### 4.4 签名
 
