@@ -346,3 +346,50 @@ func assertClaimColumns(t *testing.T, db *sql.DB) {
 		}
 	}
 }
+
+// TestClaimStoreListByIDs pins the optimizer claim loader: ListByIDs returns
+// the latest recorded decision per requested claim ID in input order and skips
+// blank or unknown IDs without fabricating records.
+func TestClaimStoreListByIDs(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenClaimStore(filepath.Join(t.TempDir(), "reflex.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	sig := "sig-list-ids"
+	for _, claim := range []Claim{
+		{ID: "c1", ProjectID: "p1", TaskType: "explore", Signature: sig, Point: PointCompletion, Content: "first"},
+		{ID: "c2", ProjectID: "p1", TaskType: "explore", Signature: sig, Point: PointCompletion, Content: "second"},
+	} {
+		if err := store.Save(ctx, claim, Result{Bool: true, Confidence: 0.99}, Meta{Decision: "allow", Outcome: "done"}); err != nil {
+			t.Fatalf("Save(%s): %v", claim.ID, err)
+		}
+	}
+	// Re-saving c1 appends history and updates the current-state row; ListByIDs
+	// must return the latest decision for c1.
+	if err := store.Save(ctx, Claim{
+		ID: "c1", ProjectID: "p1", TaskType: "explore", Signature: sig, Point: PointCompletion, Content: "first-updated",
+	}, Result{Bool: false, Confidence: 0.2}, Meta{Decision: "review", Outcome: "rejected"}); err != nil {
+		t.Fatalf("re-save c1: %v", err)
+	}
+
+	records, err := store.ListByIDs(ctx, []string{"c2", "", "missing", "c1", "c2"})
+	if err != nil {
+		t.Fatalf("ListByIDs: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want 2: %+v", len(records), records)
+	}
+	if records[0].Claim.ID != "c2" || records[0].Result.Bool != true {
+		t.Fatalf("records[0] = %+v, want c2 with result true", records[0])
+	}
+	if records[1].Claim.ID != "c1" || records[1].Result.Bool != false || records[1].Claim.Content != "first-updated" {
+		t.Fatalf("records[1] = %+v, want latest c1 with result false", records[1])
+	}
+	none, err := store.ListByIDs(ctx, nil)
+	if err != nil || len(none) != 0 {
+		t.Fatalf("ListByIDs(nil) = %d, %v; want 0, nil", len(none), err)
+	}
+}

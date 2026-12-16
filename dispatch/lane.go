@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"AIxVuln/dispatch/runtime"
 	"AIxVuln/dispatch/tasks"
@@ -198,6 +199,11 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 		if runner.ApplyBinder == nil && runner.Apply == nil {
 			runner.ApplyBinder = NewReflexApply(client)
 		}
+		if runner.RuleSource == nil {
+			// The lane already owns the rule base used by bootstrap and CE4;
+			// reuse it so a fingerprint miss falls back to the same search.
+			runner.RuleSource = ruleBase
+		}
 		cfg.Reflex = &runner
 	}
 	// Copy the runner and its runtime before adding the pre-exec guard so
@@ -210,6 +216,46 @@ func StartLane(ctx context.Context, opts LaneOptions) (*Dispatcher, error) {
 		guarded.Guard = checker.Guard
 		runner.Runtime = &guarded
 		cfg.Reflex = &runner
+	}
+	// Apply the POC grade to both sandbox execution paths after the guardrail
+	// wrapper so a command refused by either layer never reaches the sandbox.
+	if cfg.POCGate != nil {
+		pocGate := cfg.POCGate
+		pocMode := cfg.POCMode
+		rt = &pocGuardedRuntime{inner: rt, gate: pocGate, mode: pocMode}
+		if cfg.Reflex != nil && cfg.Reflex.Runtime != nil {
+			runner := *cfg.Reflex
+			runtimeCopy := *runner.Runtime
+			innerExec := runtimeCopy.Exec
+			if innerExec != nil {
+				runtimeCopy.Exec = func(ctx context.Context, projectID, command, workdir string, timeout time.Duration) (string, string, int, error) {
+					if _, err := pocGate.Admit(ctx, command, command, pocMode, false); err != nil {
+						return "", "", -1, err
+					}
+					return innerExec(ctx, projectID, command, workdir, timeout)
+				}
+			}
+			runner.Runtime = &runtimeCopy
+			cfg.Reflex = &runner
+		}
+	}
+	// Rebind the bypass optimizer's judge to the reflex runtime that now carries
+	// the guardrail and POC filters. Replay through the earlier composition-time
+	// runtime would execute candidate commands around both safety layers.
+	if cfg.ReflexOptimizer != nil && cfg.ReflexOptimizerJudge != nil && cfg.Reflex != nil && cfg.Reflex.Runtime != nil {
+		judge := cfg.ReflexOptimizerJudge(cfg.Reflex.Runtime)
+		if judge == nil {
+			cfg.ReflexOptimizer = nil
+		} else {
+			optimizer := *cfg.ReflexOptimizer
+			optimizer.Judge = judge
+			cfg.ReflexOptimizer = &optimizer
+		}
+	}
+	if cfg.ReflexGeneration != nil && cfg.Reflex != nil && cfg.Reflex.Runtime != nil {
+		generation := *cfg.ReflexGeneration
+		generation.Runtime = cfg.Reflex.Runtime
+		cfg.ReflexGeneration = &generation
 	}
 	d := New(cfg, client, drivers)
 	executor := NewExecutor(cfg, client, d.registry, rt)

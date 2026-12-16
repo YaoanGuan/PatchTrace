@@ -915,6 +915,34 @@ func TestCompletionJudgeGatesApply(t *testing.T) {
 	})
 }
 
+// TestCompletionClaimIncludesTaskContext pins that the completion judge sees
+// both the intent and the observed outcome. Without the task statement the
+// judge cannot tell whether a concrete-looking fact actually answered it, and
+// official System One noul probabilities collapse toward 0.5.
+func TestCompletionClaimIncludesTaskContext(t *testing.T) {
+	source := `function run(a) {
+		execute({name: 'bash', arguments: {command: 'probe'}});
+		finish('reflex found the marker');
+	}`
+	f := newReflexFixture(t)
+	h := f.newHarness(t, source)
+	h.runner.Apply = h.recordOutcome
+
+	h.run(t, f.dec, f.project)
+
+	claims := h.decider.claimsFor(decision.PointCompletion)
+	if len(claims) != 1 {
+		t.Fatalf("completion claims = %d, want 1", len(claims))
+	}
+	content := claims[0].Content
+	if !strings.Contains(content, "probe the target") {
+		t.Fatalf("completion claim content = %q, want the intent description", content)
+	}
+	if !strings.Contains(content, "reflex found the marker") {
+		t.Fatalf("completion claim content = %q, want the observed outcome", content)
+	}
+}
+
 // TestHintForcesReason pins the human-control rule: a new hint is a new
 // situation for the planner, and the hint digest moves the reflex signature so
 // a reflex learned without the hint cannot short-circuit the hinted state.

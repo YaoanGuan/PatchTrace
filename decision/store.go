@@ -367,6 +367,74 @@ func (s *SQLiteClaimStore) ListBySignature(ctx context.Context, signature string
 	return records, nil
 }
 
+// ListByIDs returns the latest recorded decision for each requested claim ID
+// in input order. Blank IDs, duplicates and unknown IDs are skipped. It reads
+// the current-state claims table, so a re-judged claim returns its latest row.
+func (s *SQLiteClaimStore) ListByIDs(ctx context.Context, ids []string) ([]Record, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("decision: claim store is closed")
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return []Record{}, nil
+	}
+
+	found := make(map[string]Record, len(unique))
+	const batchSize = 400
+	for start := 0; start < len(unique); start += batchSize {
+		end := start + batchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		batch := unique[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT `+claimColumns+` FROM claims WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...)
+		if err != nil {
+			return nil, fmt.Errorf("decision: list claims by id: %w", err)
+		}
+		for rows.Next() {
+			record, err := scanClaimRecord(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			found[record.Claim.ID] = record
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("decision: iterate claims by id: %w", err)
+		}
+		rows.Close()
+	}
+
+	out := make([]Record, 0, len(unique))
+	for _, id := range unique {
+		if record, ok := found[id]; ok {
+			out = append(out, record)
+		}
+	}
+	return out, nil
+}
+
 // CountBySignature returns how many recorded decisions share a signature.
 func (s *SQLiteClaimStore) CountBySignature(ctx context.Context, signature string) (int, error) {
 	if s == nil || s.db == nil {

@@ -209,3 +209,16 @@ func TestExecutorPassesArgsToReflex(t *testing.T) {
 		t.Fatalf("conclusion fact = %q, want the derived url", node.Content)
 	}
 }
+
+// TestReflexArgsURLStopsAtGluedProse pins that a URL followed immediately by
+// CJK prose or punctuation does not absorb the prose into the request path.
+func TestReflexArgsURLStopsAtGluedProse(t *testing.T) {
+	intent := openIntent{
+		Type:    "gap",
+		Content: "需探测端点 http://127.0.0.1:7860/docs：确认文档界面可达、状态码与响应头数量。",
+	}
+	args := reflexArgs(intent)
+	if got := args["url"]; got != "http://127.0.0.1:7860/docs" {
+		t.Fatalf("derived url = %q, want http://127.0.0.1:7860/docs", got)
+	}
+}

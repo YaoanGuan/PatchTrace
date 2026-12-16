@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"AIxVuln/decision"
+	"AIxVuln/reflex"
+	"AIxVuln/reflexopt"
 	"AIxVuln/safety"
 
 	yaml "github.com/goccy/go-yaml"
@@ -81,12 +83,47 @@ type Config struct {
 	// Approver answers ClassApproval commands on the explore path. A nil value
 	// means every command needing approval is rejected.
 	Approver Approver
+	// POCGate is the optional POC safety grade. When set, sandbox commands on
+	// the explore and reflex paths are classified before execution and an
+	// exploit-capable command is refused under validation mode. Nil leaves both
+	// paths unchanged.
+	POCGate *safety.POCGate
+	// POCMode is the engagement mode passed to POCGate (validation|full). An
+	// unrecognized or empty mode fails closed for exploit-capable commands.
+	POCMode string
+	// ReflexOptimizer is the optional bypass optimizer. When set, every
+	// successful reflex run is offered to it with the recorded samples; the
+	// optimizer's own sampling gate decides whether a completion is attempted.
+	// Nil leaves the reflex path unchanged.
+	ReflexOptimizer *reflexopt.Optimizer
+	// ReflexOptimizerJudge, when set, rebuilds the optimizer judge against the
+	// lane's final reflex runtime inside StartLane, after the guardrail and POC
+	// filters have wrapped that runtime. Nil keeps the optimizer's judge as is.
+	ReflexOptimizerJudge func(rt *reflex.Runtime) reflexopt.JudgeFunc
+	// ReflexGeneration is the optional reflex generation pipeline. When set, a
+	// successful explore with enough eligible claims for its signature triggers
+	// generation, replays candidates through Runtime, promotes only clean
+	// parity, and charges generation tokens to the project ledger. Nil leaves
+	// generation off.
+	ReflexGeneration *ReflexGeneration
 
 	// Logf receives the scheduler's structured single-line decision and reflex
 	// logs. A nil value (the default) falls back to the standard library
 	// log.Printf. Logging is observational only: it never changes control flow
 	// and never consumes an error.
 	Logf func(format string, args ...any)
+}
+
+// ReflexGeneration connects the reflex generator (reflex.Generator) to the
+// lane: ClaimStore supplies the repeated claims, Runtime executes candidate
+// replay, and Store receives a promoted candidate only after a clean replay.
+type ReflexGeneration struct {
+	Generator  *reflex.Generator
+	ClaimStore decision.ClaimStore
+	Store      *reflex.Store
+	// Runtime is rebound by StartLane to the reflex runtime that already
+	// carries the guardrail and POC filters.
+	Runtime *reflex.Runtime
 }
 
 // logf emits one structured log line through Config.Logf, or through the

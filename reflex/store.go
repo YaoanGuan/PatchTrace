@@ -56,6 +56,20 @@ type Run struct {
 	CreatedAt    time.Time
 }
 
+// Fingerprint is one persisted routing basis row (spec §6 fingerprints
+// table). A match carries Product/Version/SourceKeyword/Confidence; a miss is
+// stored with those fields empty and only Evidence populated, so a fallback is
+// auditable without fabricating a fingerprint.
+type Fingerprint struct {
+	ID            string
+	Product       string
+	Version       string
+	SourceKeyword string
+	Evidence      string
+	Confidence    float64
+	CreatedAt     time.Time
+}
+
 // reflexTimeLayout is fixed-width UTC so SQLite text ordering matches time
 // ordering.
 const reflexTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
@@ -72,6 +86,10 @@ CREATE TABLE IF NOT EXISTS reflex_runs (
   id TEXT PRIMARY KEY, reflex_id TEXT, project_id TEXT, intent_id TEXT,
   claim_id TEXT, success INTEGER, tokens_saved INTEGER, parity TEXT,
   evidence_hash TEXT, error TEXT, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS fingerprints (
+  id TEXT PRIMARY KEY, product TEXT, version TEXT, source_keyword TEXT,
+  evidence TEXT, confidence REAL, created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reflexes_signature ON reflexes(signature, status);
 CREATE INDEX IF NOT EXISTS idx_reflex_runs_reflex ON reflex_runs(reflex_id, created_at);
@@ -344,6 +362,90 @@ FROM reflex_runs WHERE reflex_id = ? ORDER BY created_at, id`, reflexID)
 	return runs, nil
 }
 
+// RecordFingerprints appends routing basis rows to the fingerprints table. A
+// missing ID is generated; CreatedAt defaults to now. Every row must carry a
+// non-empty Evidence string: the routing basis is what makes a match or miss
+// auditable.
+func (s *Store) RecordFingerprints(ctx context.Context, entries []Fingerprint) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Evidence) == "" {
+			return fmt.Errorf("%w: fingerprint evidence is required", ErrInvalid)
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("reflex: begin record fingerprints: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC()
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			id = newFingerprintID()
+		}
+		createdAt := entry.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO fingerprints (id, product, version, source_keyword, evidence, confidence, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, entry.Product, entry.Version, entry.SourceKeyword, entry.Evidence,
+			entry.Confidence, createdAt.UTC().Format(reflexTimeLayout),
+		); err != nil {
+			return fmt.Errorf("reflex: record fingerprint: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("reflex: commit fingerprints: %w", err)
+	}
+	return nil
+}
+
+// ListFingerprints returns the recorded routing basis rows, oldest first.
+func (s *Store) ListFingerprints(ctx context.Context) ([]Fingerprint, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, product, version, source_keyword, evidence, confidence, created_at
+FROM fingerprints ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("reflex: list fingerprints: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Fingerprint, 0)
+	for rows.Next() {
+		var (
+			entry     Fingerprint
+			createdAt string
+		)
+		if err := rows.Scan(
+			&entry.ID, &entry.Product, &entry.Version, &entry.SourceKeyword,
+			&entry.Evidence, &entry.Confidence, &createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("reflex: scan fingerprint: %w", err)
+		}
+		parsed, err := time.Parse(reflexTimeLayout, createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("reflex: parse fingerprint created_at: %w", err)
+		}
+		entry.CreatedAt = parsed
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reflex: iterate fingerprints: %w", err)
+	}
+	return out, nil
+}
+
 // MarkHit records a successful use: hit_count grows, the consecutive failure
 // counter resets so an earlier failure streak cannot accumulate across
 // successes, and confidence earns a small bonus (clamped at 1).
@@ -569,4 +671,10 @@ var runSeq atomic.Uint64
 
 func newRunID() string {
 	return fmt.Sprintf("run-%d-%d", time.Now().UTC().UnixNano(), runSeq.Add(1))
+}
+
+var fingerprintSeq atomic.Uint64
+
+func newFingerprintID() string {
+	return fmt.Sprintf("fp-%d-%d", time.Now().UTC().UnixNano(), fingerprintSeq.Add(1))
 }

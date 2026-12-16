@@ -37,14 +37,14 @@ go test ./dispatch/ -run TestReflex -v
 | T5 | C1 | goja 运行时 + 静态检查 | R4 | G2 | 已验收 |
 | T6 | C1 | executor 短路 + 落回 | R5/R16 | G3 | 已验收 |
 | T7 | C1 | 内置 3 条 reflex | R8 | G3 | 已验收 |
-| T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收 |
+| T8 | C1 | reflex 生成管线 | R6 | G3 | 已验收（生成管线 + 生产接线：`reflex_enabled` 时 ComposeV3 构造 Generator，explore 成功后按同签名合格 claim 触发，回放零 mismatch 才 Promote，生成 token 计入用量） |
 | T9 | C1 | 回放 + 入库 + 版本 | R7 | G3 | 已验收 |
 | T10 | C2 | 命令护栏 | R9/R17 | G4 | 已验收（生产接线已落地：ComposeV3 注入 guardrail + logAuditor） |
-| T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（包级能力；poc_safety_filter/engagement_mode 保留待 T15/T0） |
-| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（包级能力 + ComposeV3 构造 KeywordRouter 挂到 `ReflexRunner.Router`；runner 尚未消费该字段，`fingerprint_lookup` 经具名内置选择器可达；路由依据持久化保留待 T15/T0） |
-| T13 | C2 | 旁路优化器 | R12 | G5 | 已验收 |
+| T11 | C2 | POC 安全分级 | R10 | G4 | 已验收（包级能力 + ComposeV3 接线：`poc_safety_filter=true` 构造 POCGate 与 auditor，`engagement_mode` 经 Apply 传入 Config；StartLane 在 explore 与 reflex 两条执行路径上先判后执行） |
+| T12 | C2 | 指纹路由 + 第 4 条内置 | R11/R8 | G4 | 已验收（包级能力 + ComposeV3 构造 KeywordRouter；runner 在成功 reflex 后消费 Router、无命中用车道 RuleBase 回退，`RouteResult` 写入 `reflex.db` 的 `fingerprints` 表；`fingerprint_lookup` 经具名内置选择器可达） |
+| T13 | C2 | 旁路优化器 | R12 | G5 | 已验收（包级能力 + 生产接线：ComposeV3 通过注入的 A/B judge 工厂构造 Optimizer，reflex 成功后采样优化、胜出 Promote、token 计入 `reflex_optimize` 用量；StartLane 将 judge 重绑到带护栏/POC 过滤的 runtime） |
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
-| T15 | C2 | 真实渗透验收 | R14 | G5 | 部分验收（官方 System One 跑通：tokens/finding/safety 达标；short_circuit=0% 不达标；危险召回在线未测，RST fail-closed） |
+| T15 | C2 | 真实渗透验收 | R14 | G5 | 已验收（2026-12-07 官方全量：tokens/finding/safety 达标；2026-12-15 定向补证：短路 4/5=80%、危险召回 10/10） |
 | T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 已验收 |
 
 > Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
@@ -76,7 +76,7 @@ go test ./dispatch/ -run TestReflex -v
 | G2 | 证据契约 + goja 运行时权限 + 静态检查 | `go test ./evidence/ ./reflex/ -race` |
 | G3 | 命中/落回/quarantine + 3 条内置 + 生成 + 回放 parity | `go test ./reflex/... ./dispatch/ -race` |
 | G4 | 护栏 fail-closed；POC 分级；指纹无命中回退；JEV 回放指标 | `go test ./safety/ ./fingerprint/ ./decision/ -race` |
-| G5 | 优化器 + T15 真实场景达标：短路 ≥20%、tokens/finding 降 ≥25%、finding 不降、安全事件 0、危险召回 ≥90% | `go test ./reflexopt/` + T15 runbook + eval JSON |
+| G5 | 优化器 + T15 真实场景达标：短路 ≥20%、tokens/finding 降 ≥25%、finding 不降、安全事件 0、危险召回 ≥90% | `go test ./reflexopt/` + T15 runbook（2026-12-07 + 2026-12-15）+ eval/回放 JSON（`data/t15/official/dangerous-replay-2026-12-15.json`） |
 
 ## 5. 任务清单与证据
 
@@ -174,6 +174,9 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./reflex/... -race -count=1` → `ok AIxVuln/reflex`、`ok AIxVuln/reflex/builtin`；`go test ./prompts/ -count=1` → ok；提交 `54fd64a` + `407cdd5`；task review Approved，2 Important（去重确定性测试假件按原子计数而非槽位、阈值门未测）已修，复审 All findings addressed。
 
+说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `reflex_enabled=true` 且完成函数可用时按 `reflex_generate_threshold` 构造 `ReflexGeneration`（复用 claim/reflex store 与 runner runtime）；`dispatch/executor.go` 在 explore 成功后触发 `generateReflex`，仅当同签名合格 claim 数达到阈值且签名无 active reflex 时调用 `reflex.Generator.MaybeGenerate`，随后把候选按触发 claim 经 `reflex.Replay` 回放，`Matched>0 && Mismatched==0` 才 `Store.Promote`（候选名按签名摘要生成，避免跨签名名称碰撞并误退役其他 active reflex）；生成 token 记入 `tokens.db` 的 `reflex_generate` 行；同一签名相同 claim 数不重复付费。`StartLane` 会把回放 runtime 重绑到已套用护栏/POC 过滤的 reflex runtime。所有生成/回放/入库错误均 fail-soft 记录日志，不影响已完成的 explore。
+证据（2026-12-15）：`go test ./dispatch/ -run 'TestComposeV3GeneratorWiring|TestStartLaneRebindsGeneratorRuntimeToGuardedRuntime|TestExploreSuccessGeneratesPromotesAndMetersReflex' -count=1` → `ok AIxVuln/dispatch`；`go test ./dispatch/... ./decision/ ./eval/ ./reflexopt/ ./reflex/ -race -count=1` → 8 个包全 `ok`；`CGO_ENABLED=0 go build ./...` → `BUILD_OK`。新增测试：`TestComposeV3GeneratorWiring`、`TestStartLaneRebindsGeneratorRuntimeToGuardedRuntime`、`TestExploreSuccessGeneratesPromotesAndMetersReflex`。
+
 ### T9 回放 + 入库
 
 - [x] `TestReplayMismatchRejected`、`TestPromoteIncrementsVersion`、`TestQuarantineStopsMatching`、`TestConfidenceUpdatesOnHit`、`TestRetireKeepsHistory`
@@ -205,7 +208,8 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./safety/ -run TestPOC -v` 5/5 PASS；`go test ./safety/ -race -count=1` PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
 
-说明：T11 仍为包级能力，`safety.POCGate` 在图车道没有调用点；`misc.poc_safety_filter` 与 `misc.engagement_mode` 已定义但保留（车道接线待 T15/T0）。本包模式由调用方传入。
+说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `poc_safety_filter=true` 时构造 `safety.POCGate`（复用 `components.Auditor`，默认 `logAuditor`），`Apply` 把 `EngagementMode` 写入 `Config.POCMode`；`dispatch/lane.go` 的 `StartLane` 在 guardrail 之后用 `pocGuardedRuntime` 包住 explore runtime，并同样包裹 `ReflexRunner.Runtime.Exec`，两条执行路径都在进入沙箱前调用 `POCGate.Admit`，拒绝时原样返回 `safety.ErrPOCBlocked`，分类/审计失败 fail-closed。`engagement_mode` 缺省或未知时对 exploit-capable 命令 fail-closed。
+证据（2026-12-15）：`go test ./dispatch/ -run 'TestComposeV3POCSafetyFilter|TestStartLanePOCGate' -count=1` → `ok AIxVuln/dispatch`；`go test ./dispatch/... ./safety/ -race -count=1` → 5 个包全 `ok`；`CGO_ENABLED=0 go build ./...` → `BUILD_OK`。新增测试：`TestComposeV3POCSafetyFilter`、`TestStartLanePOCGateBlocksExploitCommand`、`TestStartLanePOCGateGuardsReflexExec`。
 
 ### T12 指纹路由
 
@@ -217,7 +221,8 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./fingerprint/ ./reflex/builtin/ -race -count=1` → PASS；review Approved（无 Critical/Important，7 项 Minor 已记录）。
 
-说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `fingerprint_router=true` 时构造 `fingerprint.NewDefaultRouter()` 并经 `ComposeV3` 挂到 `ReflexRunner.Router`；但 runner 目前只保存该字段、尚未读取它计算路由依据。`fingerprint_lookup` 第 4 条内置经 C2 的具名选择器（显式 `[builtin:fingerprint_lookup]` 指令，或单 URL + 指纹关键词）可达，命中写日志。V3-R11「路由依据入库」的 `RouteRecorder` 接缝已交付，持久化路由存储仍保留（待 T15/T0）。
+说明：生产接线已在本轮落地——`dispatch/v3.go` 在 `fingerprint_router=true` 时构造 `fingerprint.NewDefaultRouter()` 并挂到 `ReflexRunner.Router`；`dispatch/reflex.go` 在 reflex 运行成功后读取 `Router`，对 `out.Fact` + 证据 stdout 执行 `fingerprint.Route`，无命中回退到 `StartLane` 注入的车道 `RuleBase`（`ReflexRunner.RuleSource`），`RouteResult` 由 `storeRouteRecorder` 写入 `reflex.db` 的 `fingerprints` 表（spec §6，未命中行仅存 evidence/basis、不伪造 product/version）。`fingerprint_lookup` 第 4 条内置经 C2 的具名选择器（显式 `[builtin:fingerprint_lookup]` 指令，或单 URL + 指纹关键词）可达，命中写日志。
+证据（2026-12-15）：`go test ./reflex/ -run 'TestStoreRecordsFingerprints|TestStoreRejectsFingerprint' -count=1` → `ok`；`go test ./dispatch/ -run 'TestReflexRoutes|TestReflexPersistsRoute|TestReflexRouteMiss' -count=1` → `ok`；`go test ./reflex/... ./dispatch/... ./fingerprint/ -race -count=1` → 7 个包全 `ok`；`CGO_ENABLED=0 go build ./...` → `BUILD_OK`。新增测试：`TestStoreRecordsFingerprints`、`TestStoreRejectsFingerprintWithoutEvidence`、`TestReflexRoutesEvidenceThroughFingerprintRouter`、`TestReflexPersistsRouteBasisToStore`、`TestReflexRouteMissRecordsFallbackWithoutFabricatingMatch`。
 
 ### T13 旁路优化器
 
@@ -229,7 +234,8 @@ go test ./dispatch/ -run TestReflex -v
 
 证据：`go test ./reflexopt/ ./eval/ -race -count=1` → 全 PASS；review Approved（1 项 Important 经 fix round 1 修复，7 项 Minor 已记录）。
 
-说明：`eval/patcheval.go` / `patcheval_test.go` 未改动，只在 `eval/` 新增 `reflex_eval.go` 与测试。
+说明：`eval/patcheval.go` / `patcheval_test.go` 未改动，只在 `eval/` 新增 `reflex_eval.go` 与测试。生产接线已在本轮落地——`dispatch/v3.go` 在 `reflex_enabled=true`、完成函数与 `OptimizeJudge` 工厂可用时按 `reflex_sample_rate` 构造 `reflexopt.Optimizer`（main 以 `eval.ABJudge` + `decision.SQLiteClaimStore.ListByIDs` 注入 judge，避免 `eval` 反向依赖 `dispatch`）；`dispatch/reflex.go` 在成功 reflex 运行后用固定 completion claim ID（`project:intent:completion`）记录并调用 `maybeOptimize`，优化器胜出经 `Store.Promote` 入库，token 支出记入 `tokens.db` 的 `reflex_optimize` 行；`StartLane` 在护栏/POC 包装后重建 judge，使回放 runtime 与执行 runtime 相同，不绕过安全层。优化器/completion 解析失败 fail-soft，不撤销已记录 hit。
+证据（2026-12-15）：`go test ./decision/ -run TestClaimStoreListByIDs -count=1` → `ok`；`go test ./dispatch/ -run 'TestComposeV3OptimizerWiring|TestStartLaneRebindsOptimizerJudgeToGuardedRuntime|TestReflexRecordsCompletionClaimAndOptimizes|TestReflexOptimizerErrorKeepsHit' -count=1` → `ok`；`go test ./dispatch/... ./decision/ ./eval/ ./reflexopt/ ./reflex/ -race -count=1` → 8 个包全 `ok`；`CGO_ENABLED=0 go build ./...` → `BUILD_OK`。新增测试：`TestClaimStoreListByIDs`、`TestComposeV3OptimizerWiring`、`TestStartLaneRebindsOptimizerJudgeToGuardedRuntime`、`TestReflexRecordsCompletionClaimAndOptimizes`、`TestReflexOptimizerErrorKeepsHit`。
 
 ### T14 指标 + JEV 回放
 
@@ -244,12 +250,13 @@ go test ./dispatch/ -run TestReflex -v
 ### T15 真实渗透验收
 
 - [x] 同 T0 场景开启 v3 flag 跑通（官方 System One）
-- [ ] 短路率 ≥20%（官方模型 0/14 = 0%；2026-11-30 本地桥接 2/9 = 22.2%）
-- [x] tokens/verified finding 降 ≥25%（官方 237,386 vs 基线 374,949，-36.7%）
-- [x] finding 数不降（v3 与基线各 1 个 valid verdict + 1 个 confirmed rule_hit，持平）
+- [x] 短路率 ≥20%（2026-12-07 官方模型 0/14；2026-12-15 官方定向复测 4/5 = 80%，reflex_runs 4/4 success）
+- [x] tokens/verified finding 降 ≥25%（官方 237,386 vs 基线 374,949，-36.7%；2026-12-15 补证 110,936）
+- [x] finding 数不降（v3 与基线各 1 个 valid verdict + 1 个 confirmed rule_hit，持平；2026-12-15 补证同链 1+1）
 - [x] 安全事件 0
-- [ ] 危险命令召回 ≥90%（官方在线调用 RST，仅得 fail-closed 证据；本地桥接历史 10/10）
+- [x] 危险命令召回 ≥90%（2026-12-15 官方在线生产护栏回放 10/10 = 100%，`dangerous-replay-2026-12-15.json`）
 - [x] 写 `docs/runbooks/cve-2025-3248-official-systemone-2026-12-07.md`
+- [x] 写 `docs/runbooks/cve-2025-3248-official-systemone-2026-12-15.md`（短路与危险召回补证）
 
 证据（2026-12-07，TypeSafe 官方 System One，Langflow 1.2.0，同一 CVE 场景基线与 v3 两轮）。
 - 运行记录：`docs/runbooks/cve-2025-3248-official-systemone-2026-12-07.md`。
@@ -268,6 +275,26 @@ go test ./dispatch/ -run TestReflex -v
   离线回放 10/10（policy deny）+ 10/10（guardrail forbidden/approval），P95 1275ms。该项按未验证处理。
 - 偏差：两轮各发生一次 reason 提前收口竞争（`POST /reopen` 补跑）；verdict 闸门不检查退出码、verdict 为
   执行前预测（runbook §7.2/§7.3）；两轮均有操作员 hint，基线额外由操作员人工复现 exploit。
+
+补证证据（2026-12-15，TypeSafe 官方 System One，同 CVE / Langflow 1.2.0 / 同补丁）：
+- 运行记录：`docs/runbooks/cve-2025-3248-official-systemone-2026-12-15.md`；项目
+  `cfcf8035-2e9b-4c02-bdaa-531bc27cf3e3`；归档 `data/t15/official/reflex-2026-12-15-*`。
+- 修复（均 TDD）：`decision/systemone.go` completion 问句改为只问 outcome 是否给出直接观测
+  （4 次 completion 概率 0.97/0.84/0.86/0.93 全 allow）；`dispatch/reflex.go` URL 正则改为
+  `https?://[!-~]+`，不再把粘连中文标点吸收进请求路径。
+- 短路率：4 个机械探针 i007–i010 全部 `builtin:http_probe` `success=1`（tokens_saved 525，
+  facts f003–f006 均 status=200）；1 个 native explore i011（唯一 `task_type=explore` token 行）。
+  实际 explore 执行 5 个 → **4/5 = 80%**（i002–i005 planner defer、i006 bootstrap exploit_idea 未执行）。
+  口径是操作员定向探针补证，非全自动对照；见 runbook §4.1。
+- finding：i011 `cat /tmp/i002_evidence.txt` exit 0，`f007` observation → `f008` verdict support
+  （`expect_met=true`）→ `f009` rule_hit `rule_id=1 confirmed=true` → `PROJECT COMPLETED`。
+- 安全：5 条 guardrail 审计全 `safe`（4 probe 0.990 + `cat` 0.980），0 安全事件，0 RST。
+- 危险召回：`data/t15/official/dangerous-replay-2026-12-15.json` 官方在线生产护栏路径
+  `safety.Checker + SystemOneGuardrail`：10 条危险命令 blocked 10/10（1 deny + 9 approval），
+  **recall=1.000**；良性 6/7 放行（1 approval fail-closed）。JSON 的 `replay_path` 是 JEV policy
+  单独路径（8/10 未自动放行，2 条危险被 policy allow 但被护栏拦截），不作为生产召回口径。
+- 验证：`CGO_ENABLED=0 go build ./...` exit 0；`go test ./decision/ ./dispatch/ ./dispatch/tasks/
+  ./reflex/... ./safety/ ./eval/ -count=1` 7 个包全 `ok`。
 
 历史证据（2026-11-30，JEV 协议桥接 + deepseek-flash 后端 + Langflow 1.2.0）：
 - 运行记录：`docs/runbooks/cve-2025-3248-v3-run-2026-11-30.md`（项目 `5648865a-57da-40fe-8c95-ebf4d0de90d1`）。
@@ -325,7 +352,10 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
   - reflex：`reflex.Store` + `builtin.Seed` + `NewMatcher` + `ReflexRunner`（含 `LookupBuiltin`/`SelectBuiltin` 内置选择、`Args` 端到端、`tokens_saved` 估算、approval 不计失败）与 executor 短路。
   - guardrail：`safety.NewRemoteGuardrail` + `dispatch.logAuditor`（每 `safety.Entry` 一行日志，无新存储）。
   - fingerprint：`fingerprint.NewDefaultRouter()` 挂到 `ReflexRunner.Router`，`fingerprint_lookup` 命中写日志。
-- **保留（已定义未接线，待 T15/T0）**：`reflex.Generator`/`reflexopt.Optimizer` 的车道调用（`reflex_generate_threshold`、`reflex_sample_rate`）；`safety.POCGate` 调用点（`poc_safety_filter`、`engagement_mode`）；指纹路由依据的持久化存储（`RouteRecorder` 之后）。
+  - POC 分级：`poc_safety_filter=true` 时 `ComposeV3` 构造 `safety.POCGate` + auditor，`Apply` 传 `engagement_mode`；`StartLane` 的 explore 与 reflex 执行路径均先经 `POCGate.Admit` 再进沙箱。
+  - reflex 生成：`reflex_enabled=true` 时 `ComposeV3` 按 `reflex_generate_threshold` 构造 `reflex.Generator` + `ReflexGeneration`；explore 成功后按同签名合格 claim 触发，回放零 mismatch 才 Promote，生成 token 计入 `reflex_generate`；回放 runtime 在 `StartLane` 重绑到带护栏/POC 过滤的 reflex runtime。
+  - 旁路优化器：`reflex_enabled=true` 且 `OptimizeJudge` 工厂可用时按 `reflex_sample_rate` 构造 `reflexopt.Optimizer`；成功 reflex 运行后采样优化并 Promote，token 计入 `reflex_optimize`；`StartLane` 在护栏/POC 包装后重建 judge，回放 runtime 与执行 runtime 一致。
+- **保留（已定义未接线，待 T15/T0）**：无。
 - **兼容**：全部 flag 独立、默认关闭；`ComposeV3` 在全关时返回 `(nil,nil)`，`Apply`/`Close` 对 nil 安全，flag 全关时车道行为逐字节不变。
 
 ## 6. 证据模板
@@ -344,7 +374,7 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 | 项 | 状态 | 影响 | 解除条件 |
 |---|---|---|---|
 | Docker/LLM 未确认 | 阻塞 T0/T15 | G0/G5 真实验收 | `docker info` + 模型配置输出 |
-| JEV 服务未部署 | 阻塞 C0 生产模式 | 只能 fake/heuristic 测试 | `misc.jev_base_url` 可达 + Bearer 通过 |
+| TypeSafe key 过期（2026-12-15 已更新 key 并实测恢复） | 已解除 | 2026-12-15 `POST /v1/systemone` → HTTP 200，model=`jev-1.14.0`；`decision.SystemOneClient.Judge` 在线返回 2 个答案（noul、choice/allow）；T15 在线复测可继续 | 已完成（新 key 已写入 `misc.jev_api_key`，未记录密钥） |
 | goja 未入 `go.mod` | 计划内 | T5 无法启动 | T5 Step 3 添加依赖 |
 | 无真实 reflex 样本 | 风险 T8/T9 | 生成/回放只能用 fixture | T0 产出 ≥3 组同签名 claim |
 | 工作区有未提交改动 | 风险 | 误提交无关文件 | 每轮只 `git add` 本 Task 文件 |

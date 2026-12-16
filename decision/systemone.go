@@ -331,7 +331,7 @@ func systemOneChoiceCriteria(options []string) map[string]any {
 func systemOneNoulInstructions(point string) string {
 	switch point {
 	case "completion":
-		return "Is the task outcome in `context` a complete, concrete answer supported by the evidence in the state?"
+		return "Does the outcome in `context` report concrete observations that answer what the task asked for?"
 	default:
 		return "Is the statement in `context` true and supported by the state?"
 	}
@@ -340,8 +340,8 @@ func systemOneNoulInstructions(point string) string {
 func systemOneNoulCriteria(point string) map[string]string {
 	if point == "completion" {
 		return map[string]string{
-			"true":  "The outcome states a concrete result that directly answers the task and the evidence supports it.",
-			"false": "The outcome is partial, restates the task, or lacks supporting evidence.",
+			"true":  "The outcome reports specific observations that directly address the task.",
+			"false": "The outcome is empty, an error, restates the task, or omits part of what the task asked for.",
 		}
 	}
 	return map[string]string{

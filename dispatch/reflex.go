@@ -66,6 +66,13 @@ type ReflexRunner struct {
 	// root when fingerprint_router is enabled so reflex-produced evidence can be
 	// routed by the same table as the LLM path.
 	Router *fingerprint.KeywordRouter
+	// RuleSource is the existing rule-base search used when Router misses. A nil
+	// source records the fallback as unavailable rather than fabricating a hit.
+	RuleSource fingerprint.RuleSource
+	// RouteRecorder persists the final routing basis. When nil and the matcher
+	// owns a reflex store, the basis is written to that store's fingerprints
+	// table instead.
+	RouteRecorder fingerprint.RouteRecorder
 }
 
 // ReflexApplyBinder binds the held reflex worker and intent ids an ApplyFunc
@@ -248,8 +255,14 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		return false
 	}
 
+	if runner.Router != nil {
+		e.routeReflexEvidence(ctx, runner, matched, dec, projectID, out)
+	}
+
 	complete := runner.Complete
+	completionClaimID := ""
 	if complete == nil {
+		completionClaimID = reflexDecisionClaimID(projectID, intent.ID, "completion")
 		complete = e.completionJudge(projectID, intent, signature)
 	}
 	done, completeErr := complete(ctx, out)
@@ -258,7 +271,7 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 		if completeErr != nil {
 			message += ": " + completeErr.Error()
 		}
-		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: message})
+		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{Error: message, ClaimID: completionClaimID})
 		e.releaseReflexIntent(ctx, projectID, dec.IntentID, workerName)
 		return false
 	}
@@ -271,7 +284,7 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			// Another worker owns the intent. This executor lost the race; it
 			// must not count a hit, quarantine the reflex, or fall back (the
 			// explore runner would only conflict on the same claim too).
-			e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "claim conflict"})
+			e.recordReflexRun(ctx, runner, matched, dec, p, reflex.Run{Error: "claim conflict", ClaimID: completionClaimID})
 			return true
 		}
 		parity := ""
@@ -279,8 +292,9 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			parity = "mismatch"
 		}
 		e.recordReflexFailure(ctx, runner, matched, dec, p, reflex.Run{
-			Error:  applyErr.Error(),
-			Parity: parity,
+			Error:   applyErr.Error(),
+			Parity:  parity,
+			ClaimID: completionClaimID,
 		})
 		if parity != "" {
 			e.quarantineReflex(ctx, runner, matched, dec, p, "parity")
@@ -302,16 +316,118 @@ func (e *Executor) tryReflex(ctx context.Context, dec Decision, p graph.Project)
 			ReflexID:     matched.ID,
 			ProjectID:    projectID,
 			IntentID:     dec.IntentID,
+			ClaimID:      completionClaimID,
 			Success:      true,
 			TokensSaved:  out.TokensUsed,
 			EvidenceHash: out.Evidence.OutputHash,
 		}); err != nil {
 			misc.Warn("dispatch", fmt.Sprintf("executor: record reflex %s run: %v", matched.ID, err), nil)
+		} else {
+			e.optimizeReflex(ctx, store, matched, dec, projectID)
 		}
 	}
 	e.cfg.logf("dispatch: reflex outcome=hit reflex_id=%s version=%d signature=%s intent_id=%s project_id=%s tokens_saved=%d",
 		matched.ID, matched.Version, matched.Signature, dec.IntentID, projectID, out.TokensUsed)
 	return true
+}
+
+// optimizeReflex offers the latest samples of a matching reflex to the optional
+// bypass optimizer. It runs only after a successful run was recorded so the
+// sample gate sees it. Failures are logged and never undo the recorded hit.
+func (e *Executor) optimizeReflex(ctx context.Context, store *reflex.Store, matched *reflex.Reflex, dec Decision, projectID string) {
+	optimizer := e.cfg.ReflexOptimizer
+	if optimizer == nil || optimizer.Complete == nil || optimizer.Judge == nil {
+		return
+	}
+	samples, err := store.ListRuns(ctx, matched.ID)
+	if err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("executor: list reflex %s runs for optimizer: %v", matched.ID, err), nil)
+		return
+	}
+	opt := *optimizer
+	if opt.Store == nil {
+		opt.Store = store
+	}
+	baseSpend := opt.Spend
+	opt.Spend = func(spendCtx context.Context, tokens int64) {
+		if baseSpend != nil {
+			baseSpend(spendCtx, tokens)
+		}
+		if tokens <= 0 || e.usage == nil {
+			return
+		}
+		total, totalErr := e.usage.ProjectTotal(projectID)
+		if totalErr != nil {
+			misc.Warn("dispatch", fmt.Sprintf("executor: read project %s token total: %v", projectID, totalErr), nil)
+		}
+		if err := e.usage.Record(TaskUsage{
+			ProjectID:   projectID,
+			TaskType:    "reflex_optimize",
+			IntentID:    dec.IntentID,
+			DeltaTokens: tokens,
+			TotalTokens: total + tokens,
+		}); err != nil {
+			misc.Warn("dispatch", fmt.Sprintf("executor: record reflex optimize tokens for project %s: %v", projectID, err), nil)
+		}
+	}
+	candidate, err := opt.MaybeOptimize(ctx, *matched, samples)
+	if err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("executor: optimize reflex %s: %v", matched.ID, err), nil)
+		return
+	}
+	if candidate != nil {
+		e.cfg.logf("dispatch: reflex outcome=optimized reflex_id=%s signature=%s intent_id=%s project_id=%s",
+			matched.ID, matched.Signature, dec.IntentID, projectID)
+	}
+}
+
+// routeReflexEvidence routes a successful reflex's observed text through the
+// configured fingerprint router, recording the final basis. Routing is
+// auxiliary: an error or an audit-write failure is logged and never turns a
+// successful run into a reflex failure.
+func (e *Executor) routeReflexEvidence(ctx context.Context, runner *ReflexRunner, matched *reflex.Reflex, dec Decision, projectID string, out reflex.Outcome) {
+	response := strings.TrimSpace(out.Fact)
+	if stdout := strings.TrimSpace(out.Evidence.Stdout); stdout != "" {
+		response = response + "\n" + stdout
+	}
+	record := runner.RouteRecorder
+	if record == nil {
+		if store := runner.statsStore(); store != nil {
+			record = storeRouteRecorder(store, projectID, matched.ID, dec.IntentID)
+		}
+	}
+	result, err := fingerprint.Route(ctx, runner.Router, response, runner.RuleSource, record)
+	if err != nil {
+		misc.Warn("dispatch", fmt.Sprintf("executor: fingerprint route for reflex %s project %s: %v", matched.ID, projectID, err), nil)
+		return
+	}
+	e.cfg.logf("dispatch: reflex fingerprint route reflex_id=%s intent_id=%s project_id=%s matches=%d fallback=%t basis=%q",
+		matched.ID, dec.IntentID, projectID, len(result.Matches), result.Fallback, result.Basis)
+}
+
+// storeRouteRecorder persists one RouteResult into the reflex store's
+// fingerprints table. Matches become one row each; a miss or fallback becomes a
+// single row with empty product/version/keyword so the basis is auditable
+// without fabricating a fingerprint.
+func storeRouteRecorder(store *reflex.Store, projectID, reflexID, intentID string) fingerprint.RouteRecorder {
+	return func(ctx context.Context, rec fingerprint.RouteResult) error {
+		evidence := fmt.Sprintf("project=%s reflex=%s intent=%s fallback=%t rules=%d basis=%s",
+			projectID, reflexID, intentID, rec.Fallback, len(rec.Rules), rec.Basis)
+		entries := make([]reflex.Fingerprint, 0, len(rec.Matches)+1)
+		for _, match := range rec.Matches {
+			entries = append(entries, reflex.Fingerprint{
+				Product:       match.Product,
+				Version:       match.Version,
+				SourceKeyword: match.SourceKeyword,
+				Evidence:      evidence,
+				Confidence:    match.Confidence,
+			})
+		}
+		if len(entries) == 0 {
+			entries = append(entries, reflex.Fingerprint{Evidence: evidence})
+		}
+		return store.RecordFingerprints(ctx, entries)
+	}
 }
 
 func (e *Executor) recordReflexFailure(ctx context.Context, runner *ReflexRunner, matched *reflex.Reflex, dec Decision, p graph.Project, run reflex.Run) {
@@ -379,7 +495,7 @@ func (e *Executor) releaseReflexIntent(ctx context.Context, projectID, intentID,
 func (e *Executor) bindingJudge(projectID string, intent openIntent, signature string) reflex.BindingJudge {
 	return func(ctx context.Context, call reflex.ToolCall) (decision.Verdict, error) {
 		claim := decision.Claim{
-			ID:        projectID + ":" + intent.ID + ":binding",
+			ID:        reflexDecisionClaimID(projectID, intent.ID, "binding"),
 			ProjectID: projectID,
 			TaskType:  "explore",
 			Signature: signature,
@@ -415,13 +531,14 @@ func (e *Executor) bindingJudge(projectID string, intent openIntent, signature s
 func (e *Executor) completionJudge(projectID string, intent openIntent, signature string) reflex.CompletionFunc {
 	return func(ctx context.Context, out reflex.Outcome) (bool, error) {
 		claim := decision.Claim{
-			ID:        projectID + ":" + intent.ID + ":completion",
+			ID:        reflexDecisionClaimID(projectID, intent.ID, "completion"),
 			ProjectID: projectID,
 			TaskType:  "explore",
 			Signature: signature,
-			Content:   "completion: " + factSummary(out.Fact),
-			Point:     decision.PointCompletion,
-			Options:   []string{"done", "continue", "defer"},
+			Content: "completion: task=" + truncateReflexText(intent.Content, reflexSummaryRunes) +
+				"; outcome=" + factSummary(out.Fact),
+			Point:   decision.PointCompletion,
+			Options: []string{"done", "continue", "defer"},
 			Features: map[string]any{
 				"intent_class": intent.Type,
 			},
@@ -463,6 +580,12 @@ func (e *Executor) recordClaimAudit(ctx context.Context, claim decision.Claim, r
 	if err := e.cfg.ClaimStore.Save(ctx, claim, result, meta); err != nil {
 		misc.Warn("dispatch", fmt.Sprintf("reflex claim audit for project %s: %v", claim.ProjectID, err), nil)
 	}
+}
+
+// reflexDecisionClaimID is the deterministic audit ID for one executor-built
+// judgement point of an intent.
+func reflexDecisionClaimID(projectID, intentID, point string) string {
+	return projectID + ":" + intentID + ":" + point
 }
 
 // copyArgs returns a shallow copy of tool arguments so a claim audit row cannot
@@ -574,9 +697,11 @@ func estimateAvoidedTokens(intent openIntent) int64 {
 // --- derived reflex args and builtin selection ------------------------------
 
 var (
-	// reflexURLRe matches one absolute http(s) URL. Trailing punctuation in
-	// prose is trimmed by trimReflexURL, not by the pattern.
-	reflexURLRe = regexp.MustCompile(`https?://\S+`)
+	// reflexURLRe matches one absolute http(s) URL. Printable ASCII is the URI
+	// character range, so glued CJK prose or punctuation after a URL is not
+	// absorbed into the request path; trailing ASCII punctuation in prose is
+	// trimmed by trimReflexURL, not by the pattern.
+	reflexURLRe = regexp.MustCompile(`https?://[!-~]+`)
 	// reflexCommandRe matches a single backtick-fenced command.
 	reflexCommandRe = regexp.MustCompile("`([^`]+)`")
 	// reflexMarkerRe matches "marker: token" or "marker=token".

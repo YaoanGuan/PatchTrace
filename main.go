@@ -2,10 +2,14 @@ package main
 
 import (
 	"AIxVuln/Web"
+	"AIxVuln/decision"
 	"AIxVuln/dispatch"
 	"AIxVuln/dockerManager"
+	"AIxVuln/eval"
 	"AIxVuln/graphserver"
 	"AIxVuln/misc"
+	"AIxVuln/reflex"
+	"AIxVuln/reflexopt"
 	"AIxVuln/toolCalling"
 	"context"
 	"embed"
@@ -209,6 +213,11 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 		Exec:     dockerManager.NewDockerManager().ExecCapture,
 		Resolve:  dispatch.NewTaskManagerResolver(),
 		Complete: complete,
+		OptimizeJudge: func(rt *reflex.Runtime, claims *decision.SQLiteClaimStore) reflexopt.JudgeFunc {
+			return eval.ABJudge(rt, func(ctx context.Context, ids []string) ([]decision.Record, error) {
+				return claims.ListByIDs(ctx, ids)
+			})
+		},
 		Logf: func(format string, args ...any) {
 			misc.Info("dispatch", fmt.Sprintf(format, args...), nil)
 		},

@@ -15,6 +15,7 @@ import (
 	"AIxVuln/misc"
 	"AIxVuln/reflex"
 	"AIxVuln/reflex/builtin"
+	"AIxVuln/reflexopt"
 	"AIxVuln/safety"
 )
 
@@ -58,7 +59,7 @@ type V3Settings struct {
 // enabled reports whether any v3 capability is switched on. When false the lane
 // must behave exactly as before v3.
 func (s V3Settings) enabled() bool {
-	return s.DecisionMode != "off" || s.ReflexEnabled || s.GuardrailEnabled || s.FingerprintRouter
+	return s.DecisionMode != "off" || s.ReflexEnabled || s.GuardrailEnabled || s.FingerprintRouter || s.POCSafetyFilter
 }
 
 // LoadV3Settings reads and validates the v3 keys. It is pure: it never writes
@@ -179,6 +180,10 @@ type V3Deps struct {
 	Complete func(ctx context.Context, prompt string) (string, error)
 	HTTP     *http.Client
 	Logf     func(format string, args ...any)
+	// OptimizeJudge builds the optimizer's A/B replay judge. eval imports
+	// dispatch, so main injects the eval-backed judge through this factory
+	// instead of dispatch importing eval. Nil leaves the optimizer unwired.
+	OptimizeJudge func(rt *reflex.Runtime, claims *decision.SQLiteClaimStore) reflexopt.JudgeFunc
 }
 
 // V3Components is one composed v3 stack. It is owned by the caller (main's
@@ -189,11 +194,19 @@ type V3Components struct {
 	Router      *fingerprint.KeywordRouter
 	ClaimStore  *decision.SQLiteClaimStore
 	ReflexStore *reflex.Store
+	Optimizer   *reflexopt.Optimizer
+	Generation  *ReflexGeneration
+	// OptimizeJudge rebuilds the optimizer judge for a given runtime. Apply
+	// carries it onto Config so StartLane can bind the judge to the runtime
+	// that already carries the guardrail and POC filters.
+	OptimizeJudge func(rt *reflex.Runtime) reflexopt.JudgeFunc
 
-	// Decider, Policy, Guardrail and Auditor are applied to LaneOptions.Config.
+	// Decider, Policy, Guardrail, POCGate and Auditor are applied to
+	// LaneOptions.Config.
 	Decider   decision.Decider
 	Policy    decision.Policy
 	Guardrail safety.Guardrail
+	POCGate   *safety.POCGate
 	Auditor   safety.Auditor
 }
 
@@ -283,6 +296,34 @@ func ComposeV3(s V3Settings, deps V3Deps) (*V3Components, error) {
 			SelectBuiltin: defaultBuiltinSelector,
 			Router:        components.Router,
 		}
+		if deps.Complete != nil && s.GenerateThreshold > 0 {
+			components.Generation = &ReflexGeneration{
+				Generator: &reflex.Generator{
+					Threshold: s.GenerateThreshold,
+					Complete:  deps.Complete,
+				},
+				ClaimStore: claimStore,
+				Store:      store,
+				Runtime:    components.Runner.Runtime,
+			}
+		}
+		if deps.Complete != nil && deps.OptimizeJudge != nil {
+			components.OptimizeJudge = func(rt *reflex.Runtime) reflexopt.JudgeFunc {
+				if rt == nil {
+					return nil
+				}
+				return deps.OptimizeJudge(rt, claimStore)
+			}
+			judge := components.OptimizeJudge(components.Runner.Runtime)
+			if judge != nil {
+				components.Optimizer = &reflexopt.Optimizer{
+					SampleRate: s.SampleRate,
+					Complete:   deps.Complete,
+					Judge:      judge,
+					Store:      store,
+				}
+			}
+		}
 	}
 
 	if s.GuardrailEnabled {
@@ -303,6 +344,13 @@ func ComposeV3(s V3Settings, deps V3Deps) (*V3Components, error) {
 			components.Guardrail = guardrail
 		}
 		components.Auditor = logAuditor{}
+	}
+
+	if s.POCSafetyFilter {
+		if components.Auditor == nil {
+			components.Auditor = logAuditor{}
+		}
+		components.POCGate = &safety.POCGate{Auditor: components.Auditor}
 	}
 
 	return components, nil
@@ -355,6 +403,19 @@ func (c *V3Components) Apply(opts *LaneOptions) {
 	}
 	if c.Auditor != nil {
 		opts.Config.Auditor = c.Auditor
+	}
+	if c.POCGate != nil {
+		opts.Config.POCGate = c.POCGate
+		opts.Config.POCMode = c.Settings.EngagementMode
+	}
+	if c.Optimizer != nil {
+		opts.Config.ReflexOptimizer = c.Optimizer
+		if c.OptimizeJudge != nil {
+			opts.Config.ReflexOptimizerJudge = c.OptimizeJudge
+		}
+	}
+	if c.Generation != nil {
+		opts.Config.ReflexGeneration = c.Generation
 	}
 	if c.Runner != nil {
 		opts.Reflex = c.Runner

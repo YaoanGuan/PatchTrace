@@ -13,6 +13,30 @@ import (
 // consulted for commands classified as ClassApproval.
 type Approver func(ctx context.Context, projectID, command string) (bool, error)
 
+// pocGuardedRuntime wraps a SandboxRuntime with the engagement POC grade. A
+// command that is not admitted never reaches the inner runtime; classifier or
+// audit failures also fail closed.
+type pocGuardedRuntime struct {
+	inner runtime.SandboxRuntime
+	gate  *safety.POCGate
+	mode  string
+}
+
+var _ runtime.SandboxRuntime = (*pocGuardedRuntime)(nil)
+
+// Exec classifies req.Command as POC content before delegating. The path used
+// for the audit entry is the command itself because explore commands are
+// inline shells rather than named files.
+func (g *pocGuardedRuntime) Exec(ctx context.Context, projectID string, req runtime.ExecRequest) (runtime.ExecResult, error) {
+	if g.gate == nil {
+		return runtime.ExecResult{ExitCode: -1}, errors.New("dispatch: poc gate is not configured")
+	}
+	if _, err := g.gate.Admit(ctx, req.Command, req.Command, g.mode, false); err != nil {
+		return runtime.ExecResult{ExitCode: -1}, err
+	}
+	return g.inner.Exec(ctx, projectID, req)
+}
+
 // guardedRuntime wraps a SandboxRuntime with the fail-closed command guardrail.
 // A forbidden command never reaches the approver or the sandbox, and an approval
 // only proceeds when an approver accepts it and the override re-check is safe.

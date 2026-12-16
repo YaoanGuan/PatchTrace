@@ -77,7 +77,11 @@ type Executor struct {
 	// duplicate explore decisions cannot run the same program twice. The server
 	// protocol is single-dispatcher, so an in-process reservation is sufficient.
 	reflexRuns map[string]struct{}
-	wg         sync.WaitGroup
+	// generateAttempts records, per signature, the eligible claim count at the
+	// last generation attempt so a repeated explore success at the same count
+	// does not pay for another round of completions.
+	generateAttempts map[string]int
+	wg               sync.WaitGroup
 }
 
 // NewExecutor builds the production executor: every decision runs through the
@@ -103,15 +107,16 @@ func newExecutor(cfg Config, client graphserver.Client, registry *worker.Registr
 		deps.exploreWithOptions = defaults.exploreWithOptions
 	}
 	return &Executor{
-		cfg:         cfg,
-		client:      client,
-		registry:    registry,
-		rt:          rt,
-		deps:        deps,
-		reflex:      cfg.Reflex,
-		projectRuns: make(map[string]int),
-		workerRuns:  make(map[string]int),
-		reflexRuns:  make(map[string]struct{}),
+		cfg:              cfg,
+		client:           client,
+		registry:         registry,
+		rt:               rt,
+		deps:             deps,
+		reflex:           cfg.Reflex,
+		projectRuns:      make(map[string]int),
+		workerRuns:       make(map[string]int),
+		reflexRuns:       make(map[string]struct{}),
+		generateAttempts: make(map[string]int),
 	}
 }
 
@@ -284,6 +289,9 @@ func (e *Executor) run(ctx context.Context, dec Decision, p graph.Project) {
 	e.registry.MarkHealthy(dec.WorkerName)
 	if dec.TaskType == worker.TaskReason && e.deps.onReasonSuccess != nil {
 		e.deps.onReasonSuccess(p, dec.stats)
+	}
+	if dec.TaskType == worker.TaskExplore {
+		e.generateReflex(ctx, dec, p)
 	}
 }
 

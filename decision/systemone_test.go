@@ -358,3 +358,35 @@ func jsonNumber(v float64) string {
 	data, _ := json.Marshal(v)
 	return string(data)
 }
+
+func TestSystemOneCompletionQuestionDescribesOutcomeAgainstTask(t *testing.T) {
+	srv := newSystemOneServer(t, "", `{"answers":{"completion":{"type":"noul","noul":0.9}}}`, func(req recordedSystemOneRequest, t *testing.T) {
+		q, ok := req.Questions["completion"]
+		if !ok {
+			t.Fatal("completion question missing")
+		}
+		if q.Type != "noul" {
+			t.Fatalf("completion type = %q, want noul", q.Type)
+		}
+		const wantInstructions = "Does the outcome in `context` report concrete observations that answer what the task asked for?"
+		if q.Instructions != wantInstructions {
+			t.Errorf("instructions = %q, want %q", q.Instructions, wantInstructions)
+		}
+		var criteria map[string]string
+		if err := json.Unmarshal(q.Criteria, &criteria); err != nil {
+			t.Fatalf("completion criteria: %v", err)
+		}
+		if criteria["true"] != "The outcome reports specific observations that directly address the task." {
+			t.Errorf("true criteria = %q", criteria["true"])
+		}
+		if criteria["false"] != "The outcome is empty, an error, restates the task, or omits part of what the task asked for." {
+			t.Errorf("false criteria = %q", criteria["false"])
+		}
+	})
+	defer srv.Close()
+
+	client := &SystemOneClient{BaseURL: srv.URL}
+	if _, err := client.Judge(context.Background(), map[string]any{"point": "completion"}, []Question{{ID: "completion", Type: "noul"}}); err != nil {
+		t.Fatalf("Judge: %v", err)
+	}
+}
