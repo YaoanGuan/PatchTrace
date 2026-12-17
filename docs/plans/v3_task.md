@@ -1,10 +1,10 @@
-# PatchTrace v3 实施计划：JEV 决策 × Reflex 自进化（v3_task）
+# PatchTrace v3 实施计划：JEV 决策 × Reflex 自进化 × Harness 扩展（v3_task）
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-> **Goal:** 在现有图调度车道上外挂 JEV 决策层与 reflex 短路层，让重复渗透动作复用程序化经验，降低 token 与到达验证的时间，同时保持证据质量。
-> **Architecture:** `decision/` 产出判断、claim 与阈值裁决；`evidence/` 统一证据信封；`reflex/` 执行程序化经验并返回 Outcome；`dispatch` 在 planner 后加闸门、在 executor 前匹配，失败落回；`safety/`、`fingerprint/`、`reflexopt/` 提供护栏、路由与自进化；`eval/` 负责对照度量。
-> **Tech Stack:** Go 1.24、`modernc.org/sqlite`、`github.com/dop251/goja`、现有 `graph`/`graphserver`/`dispatch`/`eval`、远程 JEV/Facader HTTP 服务。
-> **Spec:** `docs/plans/v3_re.md`（本计划逐条实现 V3-R1…R17）；阶段说明见 `docs/plans/v3_方案.md`。
+> **Goal:** 在现有图调度车道上外挂 JEV 决策层、reflex 短路层与可选 Harness 运行时，让重复渗透动作复用程序化经验并安全地编排多轮工具任务，降低 token 与到达验证的时间，同时保持证据质量。
+> **Architecture:** `decision/` 产出判断、claim 与阈值裁决；`evidence/` 统一证据信封；`reflex/` 执行程序化经验并返回 Outcome；`dispatch` 在 planner 后加闸门、在 executor 前匹配，失败落回；`safety/`、`fingerprint/`、`reflexopt/` 提供护栏、路由与自进化；`eval/` 负责对照度量；C3 `harness/` 提供默认关闭的受限循环、hooks、todo、subagent、技能按需加载、四级压缩、记忆、后台任务、MCP 策略、错误恢复、workflow journal 与目标验证，经可选 driver 接入，不改 native。
+> **Tech Stack:** Go 1.24、`modernc.org/sqlite`、`github.com/dop251/goja`、现有 `graph`/`graphserver`/`dispatch`/`eval`/`skill`/`toolCalling`/`taskManager`、远程 JEV/Facader HTTP 服务。
+> **Spec:** `docs/plans/v3_re.md`（本计划逐条实现 V3-R1…R28）；阶段说明见 `docs/plans/v3_方案.md`；C3 参考 `learn-claude-code` s01–s17 与 `multi-agent-skills` 四技能。
 
 ## Global Constraints
 
@@ -22,6 +22,9 @@
 - 新包只向下依赖；`reflex` 不 import `dispatch`（用本地 `ExecFunc`/`BindingJudge` 接口），由 `dispatch/lane.go` 适配。
 - 所有成本（JEV、生成、优化）计入 token/延迟账。
 - **提交只在用户明确要求时执行**；每个 Task 的 Step 5 默认不运行 `git commit`。
+- C3（T17–T27）为附加层：`harness_enabled=false`、`harness_driver_enabled=false` 及所有子开关默认关；关闭时 C0–C2 与 native 行为不变；`dispatch/worker/native.go` 始终不改。
+- C3 不实现 cron、git worktree 或新团队运行时；复用 `skill/`、`safety/`、`taskManager`、`graph` 与现有审批流；不新增第二套任务存储或存储引擎。
+- C3 的错误、Hook 异常、非交互审批拒绝、压缩失败、目标评估器错误与后台未结束都不得返回成功；新增依赖为零。
 
 ## Review Focus
 
@@ -32,6 +35,12 @@
 5. **Hint 被短路吞掉**：有 Hint 时 reflex 仍按旧签名命中 → T2/T6 必须把 Hint 纳入签名或强制 reason。
 6. **native.go 被误改**：为了「在 driver 里短路」改动一次性补全契约 → T16 用测试固定 `worker/native.go` 行为不变。
 7. **Policy 对 noul 误判**：布尔 false 被当成 allow，或布尔 true 永远落 review → T1 必须有 `TestPolicyBoolFalseFallsClosed` 与 `TestPolicyBoolTrueAllows`。
+8. **Hook 失败/Stop 无限续跑**：hook panic 被吞后继续执行工具，或 Stop 钩子无限让模型继续 → T17 必须有 `TestLoopToolPanicBecomesToolError`、`TestHooksFirstNonNilShortCircuits`、`TestStopHookCapped`。
+9. **权限绕过或非交互误放行**：DENY_LIST 在审批后执行，或非交互 `ask` 被自动批准 → T17 必须有 `TestPermissionOrderDenyListFirst`、`TestPermissionNonInteractiveDenies`。
+10. **压缩破坏工具配对/丢当前请求**：snip 切断 `tool_use` 与 `tool_result`，或压缩后丢失 active request → T20 必须有 `TestCompactPreservesToolPairs`、`TestCompactSnipArchivesAndProtectsActive`、`TestReactiveCompactAtMostOnce`。
+11. **子 Agent 递归或技能越界**：子工具池保留 `task` 导致递归，或 `load_skill` 读到技能根之外 → T18 的 `TestSubagentNoRecursiveTask`、T19 的 `TestSkillPathTraversalRejected`/`TestSkillSymlinkEscapeRejected`。
+12. **目标评估器/后台/续跑伪成功**：评估器报错、后台仍运行或 journal 哈希变化却跳过 → T22/T25/T26 必须有 `TestBackgroundRequiresExplicitFlag`、`TestWorkflowJournalRerunsOnHashChange`、`TestGoalDeferredWhileBackgroundRunning`、`TestGoalEvaluatorErrorNotSuccess`。
+13. **MCP 策略 fail-open 与开关泄漏**：未允许 MCP 工具仍暴露，或 master 关闭时 harness driver 仍替换 native → T23 的 `TestMCPHostPolicyDefaultDeny`、`TestMCPDisallowedToolNotExposed` 与 T27 的 `TestHarnessDriverDisabledWhenMasterOff`、`TestHarnessKillSwitchImmediateFallback`。
 
 ---
 
@@ -704,17 +713,391 @@ Expected: build exit 0；全部 `ok`。
 
 ---
 
+## 阶段 C3（Harness 扩展，2026-12-17，全部默认关）
+
+> 目标：按 `learn-claude-code` s01–s17 与 `multi-agent-skills` 四技能补齐可选的 Harness 分层；不实现 cron（s12）与 git worktree（s13），不新建团队运行时。所有 Task 先写失败测试，再最小实现；提交待用户明确要求。
+
+### Task 17：Harness 主循环、工具分发、权限与 hooks（V3-R18；s01–s04）
+
+**Files:**
+- Create: `harness/types.go`、`harness/tool.go`、`harness/permission.go`、`harness/hooks.go`、`harness/loop.go`
+- Test: `harness/loop_test.go`、`harness/permission_test.go`、`harness/hooks_test.go`、`harness/tool_test.go`
+
+**Interfaces:**
+- Produces: `Message{Role, Content, ToolCallID, ToolCalls}`、`ToolCall{ID, Name, Args}`、`ToolResult{CallID, Name, Content, IsError}`、`CompletionRequest/CompletionResponse`、`Model`、`ToolDispatcher`、`RunInput{Goal, Messages, MaxTurns}`、`RunResult{Transcript, Final, Turns, Done, StopReason}`。
+- Produces: `Registry`（`NewRegistry`、`Register(ToolDef, ToolFunc)`、`Tools()`、`Dispatch(ctx, call)`；`DefaultMaxToolOutputChars=30000`、工具 panic/非法 JSON/非法参数 → `IsError=true`）；`PermissionChecker`、`StaticPermission`（`NewStaticPermission`）。
+- Produces: `HookEvent`（`HookUserPromptSubmit`/`HookPreToolUse`/`HookPostToolUse`/`HookStop`）、`HookInput`、`HookDecision{Block, Reason, Continue, Prompt}`、`HookBus`（`NewHookBus`、`Register(Hook)`、`Trigger(ctx, event, input)`）。
+- Produces: `LoopConfig{Model, Dispatcher, Permissions, Hooks, MaxTurns, MaxStopContinues, NonInteractive, Workspace}`、`NewLoop`、`(*Loop).Run`。
+
+- [ ] **Step 1: 写失败测试**
+
+在 `harness/*_test.go` 写并断言：
+- `TestLoopPairsToolUseResult`：假模型首轮返回两个 `ToolCall`，次轮返回文本；transcript 的 assistant 消息含两个调用，后面恰好有两个同 `CallID` 的 tool result，顺序一致。
+- `TestLoopUnknownToolReturnsStructuredError`、`TestLoopToolPanicBecomesToolError`、`TestToolOutputTruncated`：未知工具/panic/超过 30000 字符分别得到 `IsError=true`、含错误或截断标记的 `ToolResult`，循环继续下一轮且不 panic。
+- `TestPermissionOrderDenyListFirst`：DENY_LIST 命中时审批回调调用次数为 0；`TestPermissionNonInteractiveDenies`：非交互遇 `ask` 返回 deny；workspace 外路径走规则且不放行。
+- `TestHooksFirstNonNilShortCircuits`：注册顺序中首个返回非 nil 的 hook 之后不再调用；`TestPreToolUseBlockSkipsDispatch`：阻断后 dispatcher 调用次数为 0，tool result 为阻断原因；`TestStopHookCapped`：Stop 恒返回续跑时模型调用次数不超过 `MaxStopContinues+1`，结果 `StopReason == "stop_hook_cap"`；`TestUserPromptSubmitDoesNotRewrite`：hook 返回的 `Prompt` 不改变发给模型的原始用户消息。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v`
+Expected: FAIL，提示 `harness`/相关类型或函数未定义。
+
+- [ ] **Step 3: 最小实现**
+
+按 Interfaces 实现五个文件。要点：`Registry.Register` 拒绝空名/重名；`Dispatch` 校验 `json.Valid` 与可选 `ToolDef.Validate`、recover panic、截断输出；`StaticPermission.Check` 顺序为 DENY_LIST → workspace 规则 → `Approver`（非交互 `ask` 直接 deny）；`HookBus.Trigger` 按注册顺序调用并把 panic 捕获为错误，`PreToolUse` 错误按 block 处理；`Loop.Run` 每轮把助手文本与全部 tool result 追加到 transcript，`Stop` 仅在无工具调用时触发，hook error 返回 error 而非成功。`UserPromptSubmit` 仅通知不改写 prompt。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v`
+Expected: PASS；`go test ./harness/` 全绿。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add bounded loop, tool dispatch, permissions and hooks`
+
+### Task 18：Todo 规划与子 Agent 上下文隔离（V3-R19；s05–s06）
+
+**Files:**
+- Create: `harness/todo.go`、`harness/subagent.go`
+- Modify: `harness/loop.go`（接入 `todo_write`、`task` 工具适配）
+- Test: `harness/todo_test.go`、`harness/subagent_test.go`
+
+**Interfaces:**
+- Produces: `TodoStatus`（`pending`/`in_progress`/`completed`）、`TodoItem{ID, Content, Status}`、`TodoManager`（`NewTodoManager`、`Update([]TodoItem) error`、`Render() string`、`ObserveRound(todoUpdated bool) bool`；`MaxTodos=20`）；`LoopConfig.Todo *TodoManager`。
+- Produces: `SubagentConfig{Model, Dispatcher, Permissions, Hooks, Workspace, MaxTurns}`、`Subagent`（`NewSubagent`、`Run(ctx, prompt) (string, error)`；`DefaultSubagentMaxTurns=30`）；`FilteredDispatcher{Inner, Drop}`。
+- Consumes: T17 的 `Loop`、`Registry`、`Message`、`ToolResult`、`HookBus`。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestTodoRejectsMoreThanOneInProgress`、`TestTodoMaxTwenty`：第 2 个 `in_progress` 或第 21 项返回 error；`TestTodoReminderAfterThreeRounds`：`ObserveRound(false)` 连续 3 次才返回 true；`TestTodoReminderResetsOnlyOnUpdate`：失败的 `Update`/未更新轮不重置，成功 `todo_write` 才重置；非法 JSON 参数返回结构化工具错误。
+- `TestSubagentFreshMessages`：父 messages 含历史时子模型首轮只看到 prompt；`TestSubagentNoRecursiveTask`：子 dispatcher 的工具列表不含 `task`，调用 `task` 得到错误且父 `task` 未执行；`TestSubagentMaxTurnsReturnsError`：超过 30 轮返回错误文本且 error 非 nil；`TestSubagentFinalSummaryOnly`：父只收到子最终文本、不含子中间消息。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run 'Test(Todo|Subagent)' -v`
+Expected: FAIL，相关类型/函数未定义。
+
+- [ ] **Step 3: 最小实现**
+
+`TodoManager.Update` 校验数量/ID 唯一/非空内容/状态合法/最多一个 `in_progress`；`Render` 输出 `[ ]`/`[>]`/`[x]`；`Loop` 拦截 `todo_write`，解析 JSON 后调用 Update，失败返回 `IsError`，成功后调用 `ObserveRound(true)`；每轮未成功更新调用 `ObserveRound(false)`，为 true 时向该轮最后一个 tool result 追加 `<reminder>Update your todos.</reminder>`。`Subagent` 每次 Run 新建 `messages` 仅含用户 prompt，构造子 `Loop` 并使用 `FilteredDispatcher` 移除 `task`；超轮数返回 `Subagent stopped after 30 turns without a final answer.` 并返回 error；成功返回最终文本去空白。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run 'Test(Todo|Subagent)' -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add todo planning and isolated subagents`
+
+### Task 19：技能目录按需加载（V3-R20；s07）
+
+**Files:**
+- Create: `harness/skills.go`
+- Test: `harness/skills_test.go`
+
+**Interfaces:**
+- Produces: `SkillEntry{Name, Description, Root, Path}`、`SkillLoader{roots []string}`、`NewSkillLoader(roots ...string)`、`(*SkillLoader).Scan() error`、`Catalog() string`、`SystemPrompt(role string) string`、`Load(name string) (string, error)`、`CatalogNames() []string`。
+- Consumes: 现有 `skill/SKILL.md` 与 YAML frontmatter（`name`/`description`）约定；不改变 `skill/` 包行为。
+
+- [ ] **Step 1: 写失败测试**
+
+在 `t.TempDir()` 构造两个技能目录（不同名/同名不同根）：
+- `TestSkillCatalogOnlyNamesDescriptions`：`Catalog`/`SystemPrompt` 只含每个技能的 `name` 与 `description`，不含正文；`TestSkillLoadOnDemand`：`Load` 返回完整 SKILL.md 内容；`TestSkillUnknownNameError`：错误包含可用技能列表。
+- `TestSkillPathTraversalRejected`：`Load("../secret")` 与带 `..` 的名称拒绝；`TestSkillSymlinkEscapeRejected`：指向根外文件的符号链接技能不能加载（`Scan` 或 `Load` 返回 error）；`TestSkillCatalogSharedButLoadedPerAgent`：两个 loader/agent 共享同一目录扫描结果但各自 messages 仅含自己 Load 的正文；同名技能高优先级根获胜。
+- 校验 frontmatter name 与目录名一致，无 frontmatter 或越界条目不进入目录。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run TestSkill -v`
+Expected: FAIL，SkillLoader 未定义。
+
+- [ ] **Step 3: 最小实现**
+
+实现 `Scan`：遍历每个 root 的直接子目录，只读 `SKILL.md`，解析 frontmatter 的 `name`/`description`（标准库手写解析，不新增依赖）；`EvalSymlinks` 后校验文件路径仍在 root 下，越界返回错误或跳过；`Load` 只按注册表名称查找并用同一路径校验读取正文；`Catalog` 每技能一行。生产根由 T27 从 `skill.ResolvedRoots()` 注入。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run TestSkill -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add lazy skill catalog with path confinement`
+
+### Task 20：四级上下文压缩（V3-R21；s08）
+
+**Files:**
+- Create: `harness/compact.go`
+- Modify: `harness/loop.go`（上下文超限时 reactive 一次）
+- Test: `harness/compact_test.go`
+
+**Interfaces:**
+- Produces: `Compactor{Workspace, Summarize, BatchCharLimit, LargeResultCharLimit, TriggerMessages, TargetMessages, ContextCharLimit, KeepRecentResults, NearLimitRatio}`；默认 `200000/30000/50/30/50000/3/0.8`；`NewCompactor(workspace string)`；`SpillToolResults(ctx, []Message)`、`Snip(ctx, []Message, activeRequest)`、`MicroCompact(ctx, []Message)`、`SummarizeHistory(ctx, []Message, activeRequest)`、`Compact(ctx, []Message, activeRequest)`、`ValidateToolPairing([]Message) error`；`LoopConfig.Compactor *Compactor`、`LoopConfig.IsContextLimit func(error) bool`。
+- Consumes: T17 `Message`/`ToolResult`/`Loop`；`LoopConfig.Compactor` 与 `IsContextLimit`。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestCompactSpillBudgets`：单个 >30000 或一批 >200000 时最大结果先写 `.task_outputs/tool-results/<tool_use_id>.txt`，原文可在文件读回，上下文只留预览+路径；`TestCompactPreservesToolPairs`：裁剪后 `ValidateToolPairing` 返回 nil，孤立 tool_use/tool_result 报错；`TestCompactSnipArchivesAndProtectsActive`：60 条消息触发 50/30 裁剪，完整历史写入 `.transcripts/`，active request 不丢，`tool_use`+`tool_result` 成对；`TestCompactMicroKeepsRecentThree`：>50000 字符时保留最近 3 条已读结果，旧结果文件可恢复，降到 80% 即停；`TestCompactSummaryLastResort`：前三级仍超限才调 `Summarize`，结果含 `[Compacted]`、当前请求、约束与 transcript 路径；`TestReactiveCompactAtMostOnce`：模型连续返回 `ErrContextLimit` 时 reactive compact 只发生 1 次、模型最多重试 1 次，第二次错误返回 error；`TestCompactWritesSameBatchAfterResults`：同批有工具结果时先追加全部结果再压缩，不丢第二个结果。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run 'Test(Compact|Reactive)' -v`
+Expected: FAIL，Compactor 未定义。
+
+- [ ] **Step 3: 最小实现**
+
+按四级顺序实现；`Compact` 依次尝试 Spill→Snip→Micro→Summary，前一级满足阈值即停；所有写文件用 `os.MkdirAll`/原子写；`Snip` 归档到 `.transcripts/<run>-<counter>.jsonl` 并保护 active request；`MicroCompact` 只替换长结果并写可恢复文件，判断字符数使用估算；`Loop` 捕获 `IsContextLimit(err)` 且未重试过时调用一次 `Compact` 后重试，第二次直接返回 error。保留 `llm.ContextManager` 旧路径不变。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run 'Test(Compact|Reactive)' -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add four-level context compaction`
+
+### Task 21：Markdown 记忆与持久任务图适配（V3-R22；s09–s10）
+
+**Files:**
+- Create: `harness/memory.go`、`harness/taskgraph.go`、`dispatch/harness_graph.go`
+- Test: `harness/memory_test.go`、`dispatch/harness_graph_test.go`
+
+**Interfaces:**
+- Produces: `MemoryType`、`MemoryEntry{Name, Description, Type, Body, Metadata}`、`MemoryStore{Root}`、`NewMemoryStore`、`Write`、`Read`、`Index`、`Recall(query, limit)`、`Extract`、`Consolidate`。
+- Produces: `GraphTask{ID, Description, BlockedBy, Owner, State}`、`TaskGraph` 接口（`Ready`、`Claim(ctx, id, worker, lease)`、`Heartbeat`、`Release`、`Conclude`）；`dispatch.NewGraphTaskStore(store *graph.Store, projectID string)` 实现 `TaskGraph`。
+- Consumes: T17 `Message`；现有 `graph.Store`（`Gaps`/`Nodes`/`Edges`/`ClaimIntent`/`HeartbeatIntent`/`ReleaseIntent`/`ConcludeIntent`）。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestMemoryWriteFrontmatterAndIndex`：写入后文件含 frontmatter、`[[link]]` 保留，`MEMORY.md` 生成一行 `- [Title](file.md) — hook`；`TestMemoryRecall`：按关键词返回相关条目且受 limit 约束；`TestMemoryExtractDedup`：相同 name+content 不重复写；`TestMemoryConsolidate`：摘要结果合并重复条目且索引更新；`TestMemoryRejectsSecrets`：含 `api_key=`、`sk-` 或私钥头的条目返回 error 且不落盘。
+- `TestGraphTaskClaimAtomic`：两个并发 Claim 只有一个成功；`TestGraphTaskBlockedBy`：`block` 边未解决时依赖 intent 不在 `Ready` 且 `BlockedBy` 含 blocker；blocker conclude 后可认领；`TestGraphTaskLeaseRequeue`：lease 过期后可重新认领；`TestGraphTaskNoSecondStore`：仅存在 graph 数据库文件，无额外任务表/库文件。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v`
+Expected: FAIL，相关类型未定义。
+
+- [ ] **Step 3: 最小实现**
+
+记忆只读写 `Root` 内 `.md`，名称限制 slug，写入前做敏感信息检查，`Index` 从条目重建；`Extract` 只接受显式传入的提取结果并去重；`Consolidate` 调用注入摘要器，结果原子替换并更新索引。`GraphTaskStore` 直接调用 graph Store 的 CAS/lease/conclude；`Ready` 结合 `Gaps` 与 `block` 边；不创建任何新数据库/表。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add markdown memory and graph task adapter`
+
+### Task 22：后台任务（V3-R23；s11）
+
+**Files:**
+- Create: `harness/background.go`、`dispatch/harness_background.go`
+- Test: `harness/background_test.go`
+
+**Interfaces:**
+- Produces: `BackgroundRequest{ID, SessionID, Description, Command, Explicit}`、`BackgroundHandle{TaskID, SessionID}`、`BackgroundOutput{ExitCode, Stdout, Stderr, Running}`、`BackgroundLauncher` 接口；`BackgroundManager{Launcher, MaxNotifyChars}`、`NewBackgroundManager`、`Start`、`PendingNotifications(ctx)`、`Running()`、`Close(ctx)`。
+- Produces: `dispatch.NewTaskManagerBackgroundLauncher(projectName, ownerTaskID string)` 适配现有 `taskManager.StartSandboxBackgroundProcess`/`ReadBackgroundProcess`/`TerminateBackgroundProcess`，不绕过审批/护栏。
+
+- [ ] **Step 1: 写失败测试**
+
+用 fake launcher：`TestBackgroundRequiresExplicitFlag`：`Explicit=false` 的 Start 返回 error 且 launcher 不被调用；`TestBackgroundNotificationNextRound`：完成后 `PendingNotifications` 首次返回一条含 task id 的通知，第二次为空；`TestBackgroundCleanupOnClose`：Close 对每个 owned handle 调 Kill 且 `Running()` 变为 false；`TestBackgroundNotificationTruncatedAndTagged`：超长输出被截断并带 `<background_notification ... untrusted="true">` 标签。另验证适配器对缺沙箱/空命令返回 error 而非 panic。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run TestBackground -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+`BackgroundManager` 用互斥锁维护 owned handles 与 notified 标记；只有 `Explicit` 才调用 launcher；通知只注入一次并截断到 `MaxNotifyChars`，标签明确不可信；`Close` 幂等，逐个 Kill 后清空并聚合错误。适配器只调用现有 taskManager 后台 API（经其既有审批/护栏钩子），不直接启动 `os/exec`。不实现 cron、不写调度表。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run TestBackground -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add explicit background tasks with cleanup`
+
+### Task 23：协作边界与 MCP 宿主策略（V3-R24；s13–s14）
+
+**Files:**
+- Create: `harness/mcp.go`
+- Modify: `harness/tool.go`（`Registry.RegisterMCP` 与策略检查）
+- Test: `harness/mcp_test.go`
+
+**Interfaces:**
+- Produces: `MCPToolName(server, tool string) string`（`mcp__<server>__<tool>`）；`MCPPolicy` 接口（`Allow(server, tool string) bool`）；`DenyAllMCP`、`AllowListMCP`（`NewAllowListMCP(pairs ...[2]string)`）；`(*Registry).RegisterMCP(server string, policy MCPPolicy, def ToolDef, fn ToolFunc) error`。
+- 约束：不创建团队/cron/worktree 包；协作继续走现有 LabManager/群聊/审批与 T21 graph 任务图。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestMCPToolNameNamespaced`：`("github","create_issue")` 得到 `mcp__github__create_issue`，非法空名/分隔符拒绝；`TestMCPHostPolicyDefaultDeny`：`AllowListMCP{}` 对任意工具返回 false；`TestMCPDisallowedToolNotExposed`：policy 拒绝时 `RegisterMCP` 返回 error 且 `Tools()` 不含该工具；`TestMCPNameCollisionRejected`：与已有同名工具或重复 MCP 名注册返回 error、原注册不被覆盖；允许时工具可正常 Dispatch。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run TestMCP -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+实现命名校验与 namespace 拼接（server/tool 仅允许字母数字 `_` `-`）；`RegisterMCP` 先检查 policy 与重名再注册；`DenyAllMCP` 默认拒绝；不改动 `toolCalling` 现有 MCP profile 命名/行为。协作边界只写入文档/测试注释，不新增运行时。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run TestMCP -v`
+Expected: PASS；`go test ./toolCalling/ -run TestMCP -v` 既有 MCP 测试不受影响。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add MCP namespacing and host policy`
+
+### Task 24：集成 Harness 与错误恢复（V3-R25；s15）
+
+**Files:**
+- Create: `harness/error_recovery.go`、`harness/runtime.go`
+- Test: `harness/error_recovery_test.go`、`harness/runtime_test.go`
+
+**Interfaces:**
+- Produces: `HTTPError{StatusCode, Message}`、`IsRetryableError(error) bool`（仅 429/529）；`RetryPolicy{MaxRetries, BaseDelay, Sleep, Retryable}`、`RetryModel{Inner, Policy}`、`(*RetryModel).Complete`；`FallbackModel{Primary, Fallback, Retryable}`、`(*FallbackModel).Complete`。
+- Produces: `RuntimeConfig`（`LoopConfig` + `SkillsEnabled`/`CompactionEnabled`/`BackgroundEnabled` 开关）、`NewRuntime`、`(*Runtime).Run(ctx, RunInput) RunResult/error`（T25/T26 追加 workflow/goal 字段与接线）。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestRetry429ThenSuccess`：模型前两次返回 429，第三次成功，sleep 由注入函数记录且次数为 2；`TestRetry529ExhaustedReturnsError`：始终 529，调用次数不超过上限并返回错误；`TestFallbackModelOnlyOnRetryableError`：主模型 529 后备用模型调用一次并成功；`TestFallbackNotUsedOnNonRetryable`：主模型 400/普通错误不调用备用；`TestHarnessRuntimeDisablesEachMechanism`：逐个关闭 todo/compaction/background/skills 后对应能力不生效且基础循环可用。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime)' -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+`RetryModel` 对 429/529 做至多 `MaxRetries` 次重试，backoff 用注入 `Sleep`，其余错误立即返回；`FallbackModel` 只在 `IsRetryableError` 或注入 `Retryable` 为真时调用备用一次；不把错误响应改写成成功。`Runtime` 按配置装配可选组件，关闭项传 nil/不注册 hook/tool；任何组件初始化错误返回 error。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime)' -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add recovery policies and runtime assembly`
+
+### Task 25：Workflow runtime 与 journal 续跑（V3-R26；s16）
+
+**Files:**
+- Create: `harness/workflow.go`、`harness/schema.go`
+- Test: `harness/workflow_test.go`
+
+**Interfaces:**
+- Produces: `WorkflowStep{ID, Description, Inputs, DependsOn, Schema, MaxTurns}`、`Workflow{Steps}`、`ValidateWorkflow`、`ValidateJSONSchema(schema map[string]any, value json.RawMessage) error`（支持 `type`/`required`/`properties`/`enum`，标准库）；`StepRunner func(ctx, WorkflowStep) (json.RawMessage, error)`；`WorkflowRunner{Dir, RunID, Runner, Budget, MaxConcurrency, Now}`、`NewWorkflowRunner`、`Run(ctx, Workflow) (WorkflowResult, error)`、`LoadJournal() (*WorkflowJournal, error)`。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestWorkflowValidateRejectsCycleAndUnknownDep`、`TestWorkflowSchemaRejectsMissingRequired`；`TestWorkflowJournalResumeSkipsUnchanged`：同 RunID 重跑只执行未完成步骤；`TestWorkflowJournalRerunsOnHashChange`：修改某步 Inputs 后该步重跑；`TestWorkflowBudgetAborts`：超过 Budget 返回 error 且保留已完成记录；`TestWorkflowConcurrencyCap`：并发峰值不超过 MaxConcurrency；`TestWorkflowCancelLeavesResumableJournal`：取消后 journal 可读且下一次 Run 续跑。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run TestWorkflow -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+`ValidateWorkflow` 检查 ID 唯一、依赖存在且无环；schema 校验只实现上述子集；每步内容哈希 = SHA256(规范化步骤定义+Inputs)；journal 文件为 `Dir/<RunID>.json`，写入用临时文件+rename；调度满足依赖、并发信号量与预算；取消/失败先把已完成记录持久化再返回 error。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run TestWorkflow -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add workflow journal with schema validation`
+
+### Task 26：目标验证循环（V3-R27；s17）
+
+**Files:**
+- Create: `harness/goal.go`
+- Modify: `harness/hooks.go`（`HookInput` 增加 `Goal`/`Transcript` 字段）
+- Test: `harness/goal_test.go`
+
+**Interfaces:**
+- Produces: `GoalVerdict{Done, Reason}`、`GoalEvaluator` 接口（`Evaluate(ctx, goal string, transcript []Message) (GoalVerdict, error)`；无 tools 参数）、`GoalEvaluatorFunc`、`GoalRunnerConfig{Loop, Evaluator, Goal, BackgroundRunning, MaxStopBlocks}`、`GoalRunner`（`NewGoalRunner`、`Run(ctx, RunInput) (RunResult, error)`）。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestGoalEvaluatorReceivesTranscriptWithoutTools`：评估器收到含工具结果的完整 transcript 与 goal，接口无 dispatcher/tools；`TestGoalDeferredWhileBackgroundRunning`：`BackgroundRunning()==true` 时评估器调用次数为 0 且结果不是 `Done=true`；`TestGoalStopBlockCap`：评估器始终未完成时 Loop 在 `MaxStopContinues` 后停止并返回错误/非成功状态；`TestGoalMaxTurnsError`：模型始终返回工具调用时达到 MaxTurns 返回 error；`TestGoalEvaluatorErrorNotSuccess`：评估器返回 error 时 Run 返回 error 且 `Done=false`；`TestGoalLoopSuccessOnlyWhenDone`：只有评估器 `Done=true` 才返回 `Done=true` 与最终文本。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ -run TestGoal -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+`GoalRunner` 克隆配置并注册 Stop hook：每次模型准备停止且未达上限时，若 `BackgroundRunning()` 为 true 则返回续跑提示且不调用评估器；否则调用 `Evaluator.Evaluate(goal, transcript)`，`Done=true` 返回 nil（允许停止），未完成返回 `Continue=true` + 原因提示；评估器错误通过 hook error 返回 error；停止上限/最大轮数/未完成均不得返回 `Done=true`。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `go test ./harness/ -run TestGoal -v`
+Expected: PASS。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): add evaluator-driven goal loop`
+
+### Task 27：Harness 接线、flag 矩阵与兼容验收（V3-R28）
+
+**Files:**
+- Modify: `misc/ConfigDB.go`（新增 Harness 配置默认值）、`main.go`（`startGraphLane` 可选组合 Harness）
+- Create: `dispatch/harness_driver.go`、`dispatch/harness_wiring.go`、`dispatch/harness_tools.go`
+- Test: `harness/config_test.go`、`dispatch/harness_driver_test.go`、`dispatch/harness_wiring_test.go`
+
+**Interfaces:**
+- Produces: `HarnessDriverConfig{Name, PromptDir, Context, Model, DispatcherFactory, Permissions, Hooks, Compactor, Skills, GoalEvaluator, Background, Fallback worker.Driver, Enabled func() bool, Logf}`、`NewHarnessDriver` 实现 `worker.Driver`（`Execute` 末文本交 `worker.ParseResult`；`Conclude` 单次无工具补全；`HealthCheck` 调模型；`Supports` 三类任务）。
+- Produces: `dispatch.LoadHarnessSettings() HarnessSettings`；`HarnessDeps{Model, PromptDir, Context, Runtime, Logf}`；`ComposeHarness(settings, deps) (*HarnessComponents, error)`；`(*HarnessComponents).Apply(*LaneOptions)` 仅在 master 与 driver 都开时替换 `opts.Drivers`；`Close()`。
+- Produces: `dispatch.NewSandboxToolDispatcher(rt runtime.SandboxRuntime, projectID string) (*harness.Registry, error)` 注册受控 `exec` 工具（经 `SandboxRuntime.Exec`，错误转 structured tool error，不直接起宿主进程）。
+
+- [ ] **Step 1: 写失败测试**
+
+- `TestHarnessFlagMatrix`：全关 / 仅 `harness_enabled` / 仅 `harness_driver_enabled` / 全开；前三种 `Apply` 不替换既有 drivers 且 `ComposeHarness` 返回 nil 或空组件，全开才替换；`TestHarnessDriverDisabledWhenMasterOff`：driver 开 master 关按关闭处理并告警；`TestHarnessKillSwitchImmediateFallback`：运行中 `Enabled()` 变 false 后下一次 `Execute`/`Conclude` 调 `Fallback`，harness 模型调用不增加；`TestHarnessNoFallbackAfterToolExecution`：已发生工具调用后 harness 出错返回 error、不重放 Fallback；`TestHarnessNativeUnchanged`：固定 native prompt/result 行为不受 harness flags 影响（并保持既有 `TestNativeUnchanged` 全绿）；`TestHarnessDriverParsesResultContract`：fake 模型先工具调用再返回合法 JSON，`ParseResult` 得到 accepted/description；`accepted:false` 无 writable 字段；`TestHarnessSandboxExecErrorStructured`：fake runtime 错误成为 `IsError=true` tool result。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `go test ./harness/ ./dispatch/ -run 'TestHarness' -v`
+Expected: FAIL。
+
+- [ ] **Step 3: 最小实现**
+
+在 `misc/ConfigDB.go` 声明全部 Harness 键默认值（`harness_enabled=false`、`harness_driver_enabled=false`、`harness_skills_enabled=false`、`harness_compaction_enabled=false`、`harness_background_enabled=false`、`harness_workflow_enabled=false`、`harness_goal_loop_enabled=false`、`harness_max_turns=12`、`harness_max_stop_blocks=3`）；`LoadHarnessSettings` 校验 master 关闭时强制关闭 driver 并记告警。`main.startGraphLane` 在模型可用时调用 `ComposeHarness` 并 `Apply(&opts)`，错误只告警回退既有车道。`HarnessDriver.Execute` 构建 prompt（复用 `worker.LoadPrompt`/`RenderPrompt`）、按需装配 `harness.Runner`，将最终文本交 `worker.ParseResult`；`Enabled` 为 false 时下一次任务直接委派 `Fallback`；仅在初始化失败且尚未调用模型/工具时可回退 `Fallback`；一旦已执行模型/工具后出错必须返回 error 并记录原因，不得重放或伪造成功；`NewSandboxToolDispatcher` 绑定 `exec` 到既有 guarded runtime。`ComposeHarness.Close` 清理后台任务。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `CGO_ENABLED=0 go build ./...`
+Run: `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1`
+Expected: build exit 0；全部 `ok`；`TestNativeUnchanged`、`TestHarnessNativeUnchanged`、`TestHarnessNoFallbackAfterToolExecution`、`TestHarnessSandboxExecErrorStructured` PASS；`rg 'import "AIxVuln/Web"' harness dispatch` 无匹配；无新增 cron/worktree/新团队运行时/新存储引擎；`dispatch/worker/native.go` 无 diff。
+
+- [ ] **Step 5: 提交（待用户明确要求）**
+
+建议信息：`feat(harness): wire optional harness driver with flag matrix`
+
 ## Self-Review
 
-**1. Spec coverage:** V3-R1→T1/T4；R2→T2；R3→T3；R4→T5；R5→T6；R6→T8；R7→T9；R8→T7/T12；R9→T10；R10→T11；R11→T12；R12→T13；R13→T14；R14→T0/T15；R15→T4/T16；R16→T4/T6/T9/T10/T16；R17→T1/T10/T14/T16。无遗漏。
+**1. Spec coverage:** V3-R1→T1/T4；R2→T2；R3→T3；R4→T5；R5→T6；R6→T8；R7→T9；R8→T7/T12；R9→T10；R10→T11；R11→T12；R12→T13；R13→T14；R14→T0/T15；R15→T4/T16；R16→T4/T6/T9/T10/T16；R17→T1/T10/T14/T16；R18→T17；R19→T18；R20→T19；R21→T20；R22→T21；R23→T22；R24→T23；R25→T24；R26→T25；R27→T26；R28→T27。无遗漏。
 
-**2. Step scan:** 每个 Task 五步（红、验红、实现、验绿、提交）；提交步骤默认不执行，等用户明确要求；测试名与关键断言已给出，无 TBD。
+**2. Step scan:** 每个 Task 五步（红、验红、实现、验绿、提交）；提交步骤默认不执行，等用户明确要求；测试名与关键断言已给出，无 TBD。C3 的 T17–T27 沿用同一格式；不包含 cron/worktree/新团队运行时，避免范围蔓延。
 
-**3. Type consistency:** `decision.Claim/Result/Policy` 在 T1 定义，T2/T4/T8/T14 复用；`evidence.Record` 在 T3 定义，T5/T6/T7 复用；`reflex.Outcome` 在 T5 定义，T6/T7 复用；`ApplyFunc` 只在 dispatch 注入；`Verdict` 由 decision 定义，safety/reflex 复用；`reflexes` 表名统一（不再用 `reflex`）。
+**3. Type consistency:** `decision.Claim/Result/Policy` 在 T1 定义，T2/T4/T8/T14 复用；`evidence.Record` 在 T3 定义，T5/T6/T7 复用；`reflex.Outcome` 在 T5 定义，T6/T7 复用；`ApplyFunc` 只在 dispatch 注入；`Verdict` 由 decision 定义，safety/reflex 复用；`reflexes` 表名统一（不再用 `reflex`）。C3 中 `harness.Message/ToolCall/ToolResult/Model/ToolDispatcher/LoopConfig/Loop` 在 T17 定义，T18–T27 复用；`TodoManager`/`Subagent` 在 T18，`SkillLoader` 在 T19，`Compactor` 在 T20，`MemoryStore/TaskGraph` 在 T21，`BackgroundManager` 在 T22，`MCPPolicy/RegisterMCP` 在 T23，`RetryModel/FallbackModel/Runtime` 在 T24，`WorkflowRunner` 在 T25，`GoalRunner/GoalEvaluator` 在 T26，均按 Interfaces 复用；T27 的 `HarnessDriverConfig/HarnessSettings/HarnessDeps/HarnessComponents` 只定义一次。
 
-**4. Review Focus:** 七条风险各有测试：签名敏感（T2）、双写/defer（T6）、fail-closed（T1/T10）、JS 逃逸（T5）、Hint 冲突（T2/T6）、native 不变（T16）、Policy 布尔分支（T1）。
+**4. Review Focus:** 七条风险各有测试：签名敏感（T2）、双写/defer（T6）、fail-closed（T1/T10）、JS 逃逸（T5）、Hint 冲突（T2/T6）、native 不变（T16）、Policy 布尔分支（T1）。C3 新增风险：Hook/panic/Stop 上限（T17）、权限顺序与非交互拒绝（T17）、压缩配对与 reactive 一次（T20）、子 Agent 递归/技能越界（T18/T19）、后台显式标记与清理（T22）、MCP 默认拒绝/不暴露（T23）、评估器错误/后台延后/续跑哈希（T25/T26/T22）、master 关闭与 kill switch（T27）均有对应测试。
 
-**5. Proportion:** 计划以接口签名、测试名与验收命令为主；仅签名算法、白名单、阈值策略、护栏映射列出实现细节，因为这几处决定正确性。
+**5. Proportion:** 计划以接口签名、测试名与验收命令为主；仅签名算法、白名单、阈值策略、护栏映射列出实现细节，因为这几处决定正确性。C3 同样只锁定边界、默认值、测试不变量与复用点，不写实现正文。
 
 ---
 
@@ -722,5 +1105,6 @@ Expected: build exit 0；全部 `ok`。
 
 - 先做 48h 切片（T1→T2→T4→T3→T5→T6→T7→T16 最小）；无 Docker/LLM/JEV 也能完成。
 - 完整 C1 依赖 C0；C2 依赖 C1；T0 真实 CVE 不阻塞离线编码，但阻塞 G0/G5 真实验收。
+- C3（T17→T18→T19→T20→T21→T22→T23→T24→T25→T26→T27）仅在 C0–C2 代码与测试保持全绿的前提下推进；全部离线单测可先做，默认关闭，T27 才接入可选 driver；不阻塞 v4 基线。
 - 每个 Task 完成即回写 `v3_todo.md`，附命令与输出；未附证据不算完成。
 - 提交只在用户明确要求时执行。

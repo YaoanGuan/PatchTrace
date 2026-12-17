@@ -79,6 +79,9 @@ func (h *RunSQLTool) Execute(parameters map[string]interface{}) string {
 	command = append(command, "-u"+user)
 	command = append(command, "-p"+password)
 	command = append(command, "-e"+sql)
+	if fail := guardSandboxCommand("mysql -e " + sql); fail != "" {
+		return fail
+	}
 	timeoutTemp := parameters["timeout"]
 	var timeout int16
 	if timeoutTemp == nil {

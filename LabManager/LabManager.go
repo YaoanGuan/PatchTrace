@@ -889,11 +889,12 @@ func (lm *LabManager) GetProjectDir() string {
 func (lm *LabManager) StartTask() {
 	lm.SetStartTime(time.Now().Format("2006-01-02 15:04:05"))
 	lm.SetEndTime("")
+	overview := ""
 	if lm.webGroup != nil && lm.webGroup.pm != nil && lm.webGroup.pm.ShouldSkipProjectOverview() {
 		lm.SetStatus("调度中")
 		lm.setTotalBrainState("调度中", lm.taskContent, nil, "未提供源码，已跳过项目速览")
 		lm.notifyGroupsUpdated()
-		overview := lm.ensureProjectOverview()
+		overview = lm.ensureProjectOverview()
 		if overview != "" {
 			lm.emitBrainMessage("实验室已启动。当前任务未提供源码，已跳过项目速览并进入黑盒调度阶段。总脑上下文如下：\n" + overview)
 		} else {
@@ -904,7 +905,7 @@ func (lm *LabManager) StartTask() {
 		lm.setTotalBrainState("项目速览中", lm.lastDispatch, lm.lastDispatchGroups, lm.lastDispatchReason)
 		lm.emitBrainMessage("实验室已启动，先执行项目速览，再由总脑决定调动哪些研究组。")
 		lm.notifyGroupsUpdated()
-		overview := lm.ensureProjectOverview()
+		overview = lm.ensureProjectOverview()
 		if overview != "" {
 			if isProjectOverviewFailureFallback(overview) {
 				lm.emitBrainMessage("项目速览未成功完成，已切换为保守概览继续调度。以下是总脑当前使用的上下文：\n" + overview)
@@ -928,6 +929,7 @@ func (lm *LabManager) StartTask() {
 		lm.notifyGroupsUpdated()
 		return
 	}
+	lm.ensureLabGraphProject(overview)
 
 	plan, err := lm.planDispatchByTotalBrain(lm.taskContent, "用户", "", false)
 	if err != nil {

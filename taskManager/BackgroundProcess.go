@@ -2,7 +2,10 @@ package taskManager
 
 import (
 	"AIxVuln/dockerManager"
+	"AIxVuln/evidence"
+	"AIxVuln/labgraph"
 	"AIxVuln/misc"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -154,6 +157,9 @@ func StartSandboxBackgroundProcess(opts BackgroundProcessStartOptions) (Backgrou
 	}
 	if command == "" {
 		return BackgroundProcessSnapshot{}, fmt.Errorf("command is required")
+	}
+	if err := labgraph.GuardCommand(context.Background(), command); err != nil {
+		return BackgroundProcessSnapshot{}, err
 	}
 	sandbox, err := GetSandbox(projectName)
 	if err != nil {
@@ -922,8 +928,40 @@ func (session *backgroundProcessSession) finish(waitErr error, exitCode int) {
 		session.snapshot.Error = waitErr.Error()
 	}
 	session.markUpdatedLocked()
+	snapshot := session.snapshot
+	stdout := session.stdout.Tail(64 * 1024)
+	stderr := session.stderr.Tail(64 * 1024)
+	sandboxID := ""
+	if session.sandbox != nil {
+		sandboxID = session.sandbox.ContainerId
+	}
+	started := session.snapshot.startedAtTime
+	ended := session.snapshot.endedAtTime
 	session.mu.Unlock()
 	backgroundProcesses.emit(session.projectName)
+	recordSandboxCommandEvidence(snapshot, sandboxID, stdout, stderr, started, ended)
+}
+
+// recordSandboxCommandEvidence mirrors a completed sandbox command into the
+// v3 provenance graph as an observation fact. It is best-effort: the v2
+// background session lifecycle never fails because graph recording failed.
+func recordSandboxCommandEvidence(snapshot BackgroundProcessSnapshot, sandboxID, stdout, stderr string, started, ended time.Time) {
+	if !labgraph.Enabled() || snapshot.Source != "sandbox" {
+		return
+	}
+	if strings.TrimSpace(sandboxID) == "" || strings.TrimSpace(snapshot.Command) == "" {
+		return
+	}
+	rec, err := evidence.NewRecord(snapshot.Command, stdout, stderr, sandboxID, snapshot.ExitCode, started, ended)
+	if err != nil {
+		misc.Warn("taskManager.background", fmt.Sprintf("record sandbox evidence: %v", err), nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := labgraph.RecordObservation(ctx, snapshot.ProjectName, rec); err != nil {
+		misc.Warn("taskManager.background", fmt.Sprintf("record sandbox evidence: %v", err), nil)
+	}
 }
 
 func (session *backgroundProcessSession) snapshotView() BackgroundProcessSnapshot {

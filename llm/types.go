@@ -12,18 +12,22 @@ const (
 
 // ToolCall represents a single function call requested by the model.
 type ToolCall struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
 }
 
 // Message is the universal chat message used throughout the project.
 // It replaces openai.ChatCompletionMessage everywhere.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// ReasoningContent preserves provider-specific thinking output (for
+	// example DeepSeek reasoning_content). Reasoning models require it to be
+	// sent back on assistant messages in multi-turn tool-calling histories.
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
 
 // MarshalJSON implements json.Marshaler so that callers that previously
@@ -49,7 +53,8 @@ type Usage struct {
 
 // Response is the provider-agnostic result of a chat/responses API call.
 type Response struct {
-	Content   string     // assistant text content
-	ToolCalls []ToolCall // tool calls requested by the model
-	Usage     Usage      // token usage for this call
+	Content          string     // assistant text content
+	ReasoningContent string     // provider-specific thinking trace, if any
+	ToolCalls        []ToolCall // tool calls requested by the model
+	Usage            Usage      // token usage for this call
 }

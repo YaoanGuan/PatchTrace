@@ -1,18 +1,19 @@
 # PatchTrace v3 执行跟踪（v3_todo）
 
-当前轮次：v3 final review fix wave · 2026-11-29
-规格：`v3_re.md`（V3-R1…R17）· 计划：`v3_task.md`（T0…T16）· 阶段：`v3_方案.md`（C0=A / C1=B / C2=C 剩余）
+当前轮次：v3 C3 Harness 扩展（计划已扩展，实施未开始）· 2026-12-17
+规格：`v3_re.md`（V3-R1…R28）· 计划：`v3_task.md`（T0…T27）· 阶段：`v3_方案.md`（C0=A / C1=B / C2=C 剩余 / C3=Harness）
 
 ## 0. 下一轮唯一动作
 
-**T6 Step 1：在 `dispatch/reflex_integration_test.go`、`reflex/*_test.go` 写 9 个失败测试。**
+**T17 Step 1：在 `harness/loop_test.go`、`harness/permission_test.go`、`harness/hooks_test.go`、`harness/tool_test.go` 写 V3-R18 的失败测试（约束循环、工具配对、权限顺序、hooks 短路与 Stop 上限）。**
 
 ```bash
-go test ./dispatch/ -run TestReflex -v
+go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
 ```
 
-预期：`FAIL`（`reflex.Matcher`/`ApplyFunc` 未定义、executor 无短路）。把原始输出贴到 §5 T6 证据块。
+预期：`FAIL`（`harness` 包与相关类型/函数未定义）。把原始输出贴到 §5 T17 证据块。
 
+> 前置：v3 C0–C2 的 T1–T16 已验收；T0 仍阻塞（不影响 T17–T27 离线开发）。C3 全部开关默认关闭，不修改 `dispatch/worker/native.go`，不阻塞 v4 T1–T23 开发。
 > 执行纪律：本文件状态只认命令输出。没有「本轮跑过的命令 + 原始输出」，一律记 `未开始`。
 
 ## 1. 执行协议
@@ -46,6 +47,17 @@ go test ./dispatch/ -run TestReflex -v
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 已验收（2026-12-07 官方全量：tokens/finding/safety 达标；2026-12-15 定向补证：短路 4/5=80%、危险召回 10/10） |
 | T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 已验收 |
+| T17 | C3 | Harness 循环 + 工具 + 权限 + hooks | R18 | G6 | 未开始 |
+| T18 | C3 | Todo + Subagent 隔离 | R19 | G6 | 未开始 |
+| T19 | C3 | 技能目录按需加载 | R20 | G6 | 未开始 |
+| T20 | C3 | 四级上下文压缩 | R21 | G6 | 未开始 |
+| T21 | C3 | Markdown 记忆 + 图任务适配 | R22 | G6 | 未开始 |
+| T22 | C3 | 后台任务（cron 不做） | R23 | G6 | 未开始 |
+| T23 | C3 | 协作边界 + MCP 宿主策略 | R24 | G6 | 未开始 |
+| T24 | C3 | Harness 集成 + 错误恢复 | R25 | G6 | 未开始 |
+| T25 | C3 | Workflow runtime + journal | R26 | G6 | 未开始 |
+| T26 | C3 | 目标验证循环 | R27 | G6 | 未开始 |
+| T27 | C3 | Harness 接线 + flag 矩阵 + 兼容 | R28 | G6 | 未开始 |
 
 > Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
 
@@ -77,6 +89,7 @@ go test ./dispatch/ -run TestReflex -v
 | G3 | 命中/落回/quarantine + 3 条内置 + 生成 + 回放 parity | `go test ./reflex/... ./dispatch/ -race` |
 | G4 | 护栏 fail-closed；POC 分级；指纹无命中回退；JEV 回放指标 | `go test ./safety/ ./fingerprint/ ./decision/ -race` |
 | G5 | 优化器 + T15 真实场景达标：短路 ≥20%、tokens/finding 降 ≥25%、finding 不降、安全事件 0、危险召回 ≥90% | `go test ./reflexopt/` + T15 runbook（2026-12-07 + 2026-12-15）+ eval/回放 JSON（`data/t15/official/dangerous-replay-2026-12-15.json`） |
+| G6 | C3 Harness T17–T27 单测通过；flag 全关行为不变；native 不变；无 cron/worktree/新团队运行时/新存储 | 待 T17–T27 产出：`CGO_ENABLED=0 go build ./...` + `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1`（当前 **未开始**） |
 
 ## 5. 任务清单与证据
 
@@ -358,6 +371,89 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 - **保留（已定义未接线，待 T15/T0）**：无。
 - **兼容**：全部 flag 独立、默认关闭；`ComposeV3` 在全关时返回 `(nil,nil)`，`Apply`/`Close` 对 nil 安全，flag 全关时车道行为逐字节不变。
 
+### C3 扩展任务（T17–T27，全部未开始）
+
+> 计划见 `v3_task.md` 阶段 C3；每个 Task 完成后必须在本节贴真实命令与原始输出，否则保持未勾选。所有开关默认关，不实现 cron/worktree/新团队运行时。
+
+#### T17 Harness 主循环、工具分发、权限与 hooks
+
+- [ ] 写 `harness/loop_test.go`、`permission_test.go`、`hooks_test.go`、`tool_test.go` 的 V3-R18 失败测试
+- [ ] `go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v` 先 FAIL 后 PASS
+- [ ] 工具配对/panic/非法参数/截断、权限顺序、非交互拒绝、hook 短路、Stop 上限均有测试证据
+- [ ] 提交（待用户明确要求）
+
+#### T18 Todo 规划与子 Agent 上下文隔离
+
+- [ ] 写 `harness/todo_test.go`、`subagent_test.go` 失败测试
+- [ ] `go test ./harness/ -run 'Test(Todo|Subagent)' -v` 先 FAIL 后 PASS
+- [ ] 证明子消息隔离、移除 `task` 防递归、超限返回错误、todo 提醒与上限
+- [ ] 提交（待用户明确要求）
+
+#### T19 技能目录按需加载
+
+- [ ] 写 `harness/skills_test.go` 失败测试
+- [ ] `go test ./harness/ -run TestSkill -v` 先 FAIL 后 PASS
+- [ ] 证明目录只含 name/description、按需 Load、越界/符号链接拒绝
+- [ ] 提交（待用户明确要求）
+
+#### T20 四级上下文压缩
+
+- [ ] 写 `harness/compact_test.go` 失败测试
+- [ ] `go test ./harness/ -run 'Test(Compact|Reactive)' -v` 先 FAIL 后 PASS
+- [ ] 证明四 budgets、tool 配对、active request、reactive 仅一次、同批结果后压缩
+- [ ] 提交（待用户明确要求）
+
+#### T21 Markdown 记忆与持久任务图适配
+
+- [ ] 写 `harness/memory_test.go`、`dispatch/harness_graph_test.go` 失败测试
+- [ ] `go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v` 先 FAIL 后 PASS
+- [ ] 证明 frontmatter/索引/recall/去重/脱敏，以及 graph CAS/block/lease/无第二存储
+- [ ] 提交（待用户明确要求）
+
+#### T22 后台任务（cron 不做）
+
+- [ ] 写 `harness/background_test.go` 失败测试
+- [ ] `go test ./harness/ -run TestBackground -v` 先 FAIL 后 PASS
+- [ ] 证明显式标记、下轮一次通知、截断+untrusted 标签、Close 清理进程组
+- [ ] 提交（待用户明确要求）
+
+#### T23 协作边界与 MCP 宿主策略
+
+- [ ] 写 `harness/mcp_test.go` 失败测试
+- [ ] `go test ./harness/ -run TestMCP -v` 先 FAIL 后 PASS；既有 `toolCalling` MCP 测试不受影响
+- [ ] 证明命名空间、默认拒绝、未允许不暴露、重名拒绝；无新团队/cron/worktree 包
+- [ ] 提交（待用户明确要求）
+
+#### T24 集成 Harness 与错误恢复
+
+- [ ] 写 `harness/error_recovery_test.go`、`runtime_test.go` 失败测试
+- [ ] `go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime)' -v` 先 FAIL 后 PASS
+- [ ] 证明仅 429/529 重试、备用最多一次、非重试错误不 fallback、组件开关生效
+- [ ] 提交（待用户明确要求）
+
+#### T25 Workflow runtime 与 journal 续跑
+
+- [ ] 写 `harness/workflow_test.go` 失败测试
+- [ ] `go test ./harness/ -run TestWorkflow -v` 先 FAIL 后 PASS
+- [ ] 证明 DAG/schema 校验、同哈希跳过、变更重跑、预算/并发、取消可续跑
+- [ ] 提交（待用户明确要求）
+
+#### T26 目标验证循环
+
+- [ ] 写 `harness/goal_test.go` 失败测试
+- [ ] `go test ./harness/ -run TestGoal -v` 先 FAIL 后 PASS
+- [ ] 证明评估器无工具、后台延后、Stop 上限/最大轮数、评估器错误不算成功
+- [ ] 提交（待用户明确要求）
+
+#### T27 Harness 接线、flag 矩阵与兼容验收
+
+- [ ] 写 `harness/config_test.go`、`dispatch/harness_driver_test.go`、`dispatch/harness_wiring_test.go` 失败测试
+- [ ] `go test ./harness/ ./dispatch/ -run 'TestHarness' -v` 先 FAIL 后 PASS
+- [ ] `CGO_ENABLED=0 go build ./...` exit 0
+- [ ] `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1` 全 `ok`
+- [ ] 证明 flag 矩阵、master 关闭强制关闭、kill switch、已执行工具后不回退重放、native 不变、无 `Web` import、无新存储/cron/worktree
+- [ ] 提交（待用户明确要求）
+
 ## 6. 证据模板
 
 ```text
@@ -380,6 +476,9 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 | 工作区有未提交改动 | 风险 | 误提交无关文件 | 每轮只 `git add` 本 Task 文件 |
 | 48h 范围蔓延 | 风险 | 演示切片做不完 | 严格只做 §3 八步 |
 | 演示数据无真实 finding | 风险 v4 | 路演不可信 | T0 真实产出；无证据不展示 |
+| C3 Harness 尚未实现 | 计划态 | 不影响 C0–C2 与 v4 基线 | 按 T17–T27 逐项 TDD；未出证据前状态保持 `未开始` |
+| C3 范围蔓延到 cron/worktree/新团队运行时 | 已拍板不做 | 增加无人值守执行面与维护成本 | 仅映射说明，不建包/不建表；T27 红线检查 |
+| Harness 开关泄漏到 native | 高风险 | 破坏一次性补全契约与 v4 基线 | T27 flag 矩阵 + kill switch + `TestNativeUnchanged`/`TestHarnessNativeUnchanged` |
 
 ## 8. 决策记录
 
@@ -394,6 +493,10 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 | 2026-11-27 | 48h 先做 3 条内置；第 4 条放 T12 | 控制演示范围，指纹依赖 C2 |
 | 2026-11-27 | `decision_mode` 与 `reflex_enabled` 分离 | 可单独灰度，全关时行为不变 |
 | 2026-11-27 | 表名统一 `reflexes` | 避免 `reflex` 单复数混用 |
+| 2026-12-17 | 按 learn-claude-code s01–s17 / multi-agent-skills 追加 C3 Harness 扩展（T17–T27/R18–R28） | 用户要求扩展 v3 方案及全部 v3 文档；默认关闭、加法式 |
+| 2026-12-17 | C3 复用 graph/skill/safety/taskManager，不建第二套任务存储 | 保持单二进制、SQLite、一个事实源 |
+| 2026-12-17 | C3 明确不做 cron（s12）与 git worktree（s13） | 图调度是唯一调度权威；沙箱/项目目录已隔离 |
+| 2026-12-17 | C3 可选 driver 只在显式 flag 下替换图车道 driver 集合 | 避免改变默认 worker 选择与 native 契约 |
 
 ## 9. 验收口径
 
@@ -403,3 +506,4 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 - **JEV 自动放行**：只允许 `safe` 且置信度 ≥0.9；`deny/forbidden` 永不自动放行。
 - **48h 演示**：只证明 G-demo；不得宣称 G0–G5 已过。
 - **发布**：G0–G5 全过 + T15 指标达标，缺一不发布。
+- **C3 Harness**：工具配对/权限顺序/非交互拒绝/Hook 短路与 Stop 上限/四压缩配对/图认领原子/MCP 默认拒绝/评估器错误不算成功/flag 全关行为不变；无证据不标已验收；C3 不改变 v3 发布门槛。

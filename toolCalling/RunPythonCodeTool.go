@@ -47,6 +47,9 @@ func (h *RunPythonCodeTool) Execute(parameters map[string]interface{}) string {
 	command = append(command, "python3")
 	command = append(command, "-c")
 	command = append(command, codeTemp.(string))
+	if fail := guardSandboxCommand("python -c " + codeTemp.(string)); fail != "" {
+		return fail
+	}
 	timeoutTemp := parameters["timeout"]
 	var timeout int16
 	if timeoutTemp == nil {

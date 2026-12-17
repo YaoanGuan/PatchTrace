@@ -3,11 +3,13 @@ package llm
 import (
 	"AIxVuln/misc"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/shared"
 )
 
@@ -16,21 +18,37 @@ import (
 type OpenAIChatClient struct {
 	cli           openai.Client
 	configSection string
+	baseURL       string
 }
 
 // NewOpenAIChatClient creates a client that uses the Chat Completions API.
 // configSection is the config.ini section (e.g. "decision", "ops") used to
 // read per-section overrides such as STREAM.
-func NewOpenAIChatClient(configSection string, opts ...option.RequestOption) *OpenAIChatClient {
+func NewOpenAIChatClient(configSection, baseURL string, opts ...option.RequestOption) *OpenAIChatClient {
 	return &OpenAIChatClient{
 		cli:           openai.NewClient(opts...),
 		configSection: configSection,
+		baseURL:       baseURL,
 	}
+}
+
+// requiresReasoningContent reports whether the endpoint expects the
+// reasoning_content field to be echoed back on assistant tool-call messages.
+// DeepSeek thinking mode rejects histories that omit it, even when the stored
+// reasoning trace is empty.
+func (c *OpenAIChatClient) requiresReasoningContent(model string) bool {
+	if c == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(c.baseURL), "deepseek") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "deepseek")
 }
 
 // Chat implements Client.Chat via the Chat Completions API.
 func (c *OpenAIChatClient) Chat(ctx context.Context, model string, messages []Message, tools []ToolDef) (Response, error) {
-	msgs := messagesToChatParams(messages)
+	msgs := messagesToChatParamsForProvider(messages, c.requiresReasoningContent(model))
 	params := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(model),
 		Messages: msgs,
@@ -88,6 +106,7 @@ func (c *OpenAIChatClient) chatStream(ctx context.Context, params openai.ChatCom
 		}
 		delta := chunk.Choices[0].Delta
 		r.Content += delta.Content
+		r.ReasoningContent += reasoningContentFromExtraFields(delta.JSON.ExtraFields)
 		for _, tc := range delta.ToolCalls {
 			idx := int(tc.Index)
 			existing, ok := tcMap[idx]
@@ -127,6 +146,10 @@ func (c *OpenAIChatClient) chatStream(ctx context.Context, params openai.ChatCom
 // --- conversion helpers: llm types → Chat Completions params ---
 
 func messagesToChatParams(msgs []Message) []openai.ChatCompletionMessageParamUnion {
+	return messagesToChatParamsForProvider(msgs, false)
+}
+
+func messagesToChatParamsForProvider(msgs []Message, includeEmptyReasoning bool) []openai.ChatCompletionMessageParamUnion {
 	out := make([]openai.ChatCompletionMessageParamUnion, 0, len(msgs))
 	for _, m := range msgs {
 		switch m.Role {
@@ -151,6 +174,9 @@ func messagesToChatParams(msgs []Message) []openai.ChatCompletionMessageParamUni
 				Content: openai.ChatCompletionAssistantMessageParamContentUnion{
 					OfString: openai.String(m.Content),
 				},
+			}
+			if m.ReasoningContent != "" || (includeEmptyReasoning && len(m.ToolCalls) > 0) {
+				asst.SetExtraFields(map[string]any{"reasoning_content": m.ReasoningContent})
 			}
 			if len(m.ToolCalls) > 0 {
 				for _, tc := range m.ToolCalls {
@@ -205,7 +231,10 @@ func fromChatCompletion(resp *openai.ChatCompletion) (Response, error) {
 		return Response{}, fmt.Errorf("empty response (finish_reason=none)")
 	}
 	msg := resp.Choices[0].Message
-	r := Response{Content: msg.Content}
+	r := Response{
+		Content:          msg.Content,
+		ReasoningContent: reasoningContentFromExtraFields(msg.JSON.ExtraFields),
+	}
 	if resp.Usage.TotalTokens > 0 {
 		r.Usage = Usage{
 			PromptTokens:     resp.Usage.PromptTokens,
@@ -224,4 +253,22 @@ func fromChatCompletion(resp *openai.ChatCompletion) (Response, error) {
 		}
 	}
 	return r, nil
+}
+
+// reasoningContentFromExtraFields extracts the non-standard reasoning_content
+// field returned by DeepSeek and other OpenAI-compatible reasoning models.
+func reasoningContentFromExtraFields(fields map[string]respjson.Field) string {
+	field, ok := fields["reasoning_content"]
+	if !ok {
+		return ""
+	}
+	raw := field.Raw()
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	var out string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return ""
+	}
+	return out
 }

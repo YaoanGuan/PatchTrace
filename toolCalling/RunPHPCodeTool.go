@@ -47,6 +47,9 @@ func (h *RunPHPCodeTool) Execute(parameters map[string]interface{}) string {
 	command = append(command, "php")
 	command = append(command, "-r")
 	command = append(command, codeTemp.(string))
+	if fail := guardSandboxCommand("php -r " + codeTemp.(string)); fail != "" {
+		return fail
+	}
 	timeoutTemp := parameters["timeout"]
 	var timeout int16
 	if timeoutTemp == nil {

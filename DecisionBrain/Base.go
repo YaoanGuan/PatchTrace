@@ -1371,6 +1371,7 @@ func (db *DecisionBrain) SubmitCandidateExploitIdeaHandler(exploitIdea *taskMana
 		exploitIdea.State = "未验证"
 		db.exploitIdeaList = append(db.exploitIdeaList, exploitIdea)
 		db.flushExploitIdeaList()
+		db.syncExploitIdeaToGraph(exploitIdea)
 		// Broadcast updated exploitIdea list to all running analysis agents so they avoid duplicate mining.
 		db.broadcastExploitIdeaSummaryToAnalyzers()
 		policy := db.currentExploitAutomationPolicy()
@@ -1478,6 +1479,11 @@ func (db *DecisionBrain) SubmitExploitIdeaHandler(exploitIdeaId string, exploitI
 		if db.store != nil {
 			_ = db.store.UpsertExploitableIdea(exploitIdea)
 		}
+		title := ""
+		if exploitIdea.ExploitPoint != nil {
+			title = exploitIdea.ExploitPoint.Title
+		}
+		db.syncFindingToGraph(formatExploitFinding(exploitIdea.ExploitIdeaId, title, evidence, poc))
 	} else {
 		exploitIdea.State = "验证失败"
 	}
@@ -1506,6 +1512,7 @@ func (db *DecisionBrain) SubmitExploitChainHandler(exploitChainId string, exploi
 			_ = db.store.UpsertExploitableChain(exploitChain)
 		}
 		db.startVerifiedReportForExploitChain(exploitChain)
+		db.syncFindingToGraph(formatExploitChainFinding(exploitChain))
 	} else {
 		exploitChain.State = "验证失败"
 	}

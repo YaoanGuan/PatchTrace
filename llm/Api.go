@@ -104,8 +104,9 @@ func sleepWithContext(ctx context.Context, delay time.Duration) error {
 // preserving any tool calls.
 func ResponseToMessage(resp Response) Message {
 	return Message{
-		Role:      RoleAssistant,
-		Content:   resp.Content,
-		ToolCalls: resp.ToolCalls,
+		Role:             RoleAssistant,
+		Content:          resp.Content,
+		ReasoningContent: resp.ReasoningContent,
+		ToolCalls:        resp.ToolCalls,
 	}
 }

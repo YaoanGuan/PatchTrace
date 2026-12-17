@@ -224,7 +224,7 @@ func getOrCreateCachedClient(cfg *llmSectionConfig, apiKey string) Client {
 		if cfg.baseURL != "" {
 			opts = append(opts, option.WithBaseURL(cfg.baseURL))
 		}
-		inner = NewOpenAIChatClient(cfg.section, opts...)
+		inner = NewOpenAIChatClient(cfg.section, cfg.baseURL, opts...)
 	}
 
 	sem := getOrCreateSemaphore(apiKey, cfg.maxRequest)

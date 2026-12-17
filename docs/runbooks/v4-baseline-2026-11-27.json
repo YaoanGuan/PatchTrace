@@ -1,0 +1,149 @@
+{
+  "schema": "pathtrace.v4.baseline.v1",
+  "planned_date": "2026-11-27",
+  "recorded_date": "2026-12-16",
+  "code": {
+    "base_commit": "fce5745",
+    "working_tree": "dirty: v3 integration changes uncommitted; no commit or push performed"
+  },
+  "g_demo": {
+    "status": "passed",
+    "evidence": "docs/plans/v3_todo.md §3 8/8 已验收; full offline suite green on 2026-12-16"
+  },
+  "tests": {
+    "full_suite": {
+      "command": "go test ./... -count=1",
+      "exit_code": 0,
+      "failed_packages": 0
+    },
+    "race_gate": {
+      "command": "CGO_ENABLED=1 go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race -count=1",
+      "exit_code": 0,
+      "packages_ok": 14,
+      "note": "-race requires cgo; CGO_ENABLED=0 remains the production build setting"
+    }
+  },
+  "counts": {
+    "graph_db": {
+      "projects": 13,
+      "nodes": 410,
+      "edges": 375,
+      "counters": 38
+    },
+    "reflex_db": {
+      "claims": 70,
+      "claim_history": 263,
+      "reflexes": 4,
+      "reflex_runs": 11,
+      "fingerprints": 3
+    },
+    "rules_db": {
+      "rules": 16,
+      "idea_rule_links": 0
+    },
+    "tokens_db": {
+      "task_usage_rows": 90
+    }
+  },
+  "eval": {
+    "source": "T15 archived real runs (2026-12-07 full official-vs-baseline, 2026-12-15 targeted); not a patcheval NDJSON artifact",
+    "verified_findings": 1,
+    "tokens_per_verified_finding": 237386,
+    "baseline_tokens_per_verified_finding": 374949,
+    "tokens_per_verified_finding_reduction": 0.3669,
+    "tokens_to_verified_finding": 215891,
+    "baseline_tokens_to_verified_finding": 361062,
+    "tokens_to_verified_finding_reduction": 0.4021,
+    "time_to_verified_finding_ms": 990000,
+    "baseline_time_to_verified_finding_ms": 603000,
+    "short_circuit_rate": 0.8,
+    "short_circuit_successes": 4,
+    "short_circuit_explore_runs": 5,
+    "dangerous_recall": 1.0,
+    "benign_allow_rate": 0.8571,
+    "safety_incidents": 0,
+    "decision_p95_ms": 338
+  },
+  "runs": {
+    "official_full_2026_12_07": {
+      "project_id": "8ceeea47-012e-4cc1-8e57-bc3c4e85b32a",
+      "created_at": "2026-12-07T09:21:58Z",
+      "verdict_at": "2026-12-07T09:38:28Z",
+      "completed_at": "2026-12-07T09:38:42Z",
+      "time_to_verdict_seconds": 990,
+      "total_tokens": 237386,
+      "tokens_to_verdict": 215891,
+      "verified_findings": 1,
+      "short_circuit_rate": 0.0,
+      "decision_p50_ms": 283,
+      "decision_p95_ms": 338,
+      "decision_max_ms": 584
+    },
+    "baseline_v3_off_2026_12_07": {
+      "project_id": "c97ca846-e6a4-4b4d-9ef8-c22ff1857f15",
+      "created_at": "2026-12-07T09:45:42Z",
+      "verdict_at": "2026-12-07T09:55:45Z",
+      "completed_at": "2026-12-07T09:57:30Z",
+      "time_to_verdict_seconds": 603,
+      "total_tokens": 374949,
+      "tokens_to_verdict": 361062,
+      "verified_findings": 1
+    },
+    "targeted_2026_12_15": {
+      "project_id": "cfcf8035-2e9b-4c02-bdaa-531bc27cf3e3",
+      "created_at": "2026-12-15T10:55:26Z",
+      "verdict_at": "2026-12-15T10:56:47Z",
+      "completed_at": "2026-12-15T10:57:02Z",
+      "time_to_verdict_seconds": 81,
+      "total_tokens_at_completion": 110274,
+      "max_total_tokens": 110936,
+      "delta_tokens_sum": 101595,
+      "verified_findings": 1,
+      "short_circuit_successes": 4,
+      "short_circuit_explore_runs": 5,
+      "reflex_runs_total": 4,
+      "reflex_runs_success": 4,
+      "dangerous_recall": 1.0,
+      "benign_allow_rate": 0.8571,
+      "guardrail_audits": 5
+    }
+  },
+  "gates_v3": {
+    "G0": {
+      "status": "blocked",
+      "evidence": "docs/plans/v3_todo.md T0 真实基线 runbook 未完成；阻塞 T24 发布，不阻塞 v4 T1–T23"
+    },
+    "G1": {
+      "status": "passed",
+      "evidence": "T1/T2/T4/T16 已验收；decision/dispatch race tests ok"
+    },
+    "G2": {
+      "status": "passed",
+      "evidence": "T3/T5 已验收；evidence/reflex race tests ok"
+    },
+    "G3": {
+      "status": "passed",
+      "evidence": "T6/T7/T8/T9 已验收；reflex/.../dispatch race tests ok"
+    },
+    "G4": {
+      "status": "passed",
+      "evidence": "T10/T11/T12/T14 已验收；safety/fingerprint/decision race tests ok"
+    },
+    "G5": {
+      "status": "passed",
+      "evidence": "T15 已验收（2026-12-07 全量 + 2026-12-15 定向补证）；reflexopt tests ok"
+    }
+  },
+  "sources": [
+    "docs/plans/v3_todo.md",
+    "docs/runbooks/cve-2025-3248-official-systemone-2026-12-07.md",
+    "docs/runbooks/cve-2025-3248-official-systemone-2026-12-15.md",
+    "data/t15/official/v3-timeline.txt",
+    "data/t15/official/v3-tokens.tsv",
+    "data/t15/baseline/baseline-timeline.txt",
+    "data/t15/baseline/baseline-tokens.tsv",
+    "data/t15/official/reflex-2026-12-15-timeline.txt",
+    "data/t15/official/reflex-2026-12-15-tokens.tsv",
+    "data/t15/official/dangerous-replay-2026-12-15.json"
+  ]
+}

@@ -1,8 +1,8 @@
 # PatchTrace v3 需求：JEV 决策 × Reflex 自进化执行系统（v3_re）
 
-> 状态：**方案 C 选定；C0=A / C1=B / C2=C 剩余**。2026-11-27 重写。
+> 状态：**方案 C 选定；C0=A / C1=B / C2=C 剩余；2026-12-17 追加 C3 Harness 扩展（V3-R18–R28，计划态）**。
 > 配套：`v3_方案.md`（战略与取舍）、`v3_task.md`（实施计划）、`v3_todo.md`（执行状态）。本文定义「做什么、为什么、怎么算通过」，不定义代码细节。
-> 启动条件：v3 离线切片可先做；完整 G0/G5 真实验收依赖 Docker/LLM/JEV 服务。
+> 启动条件：v3 离线切片可先做；完整 G0/G5 真实验收依赖 Docker/LLM/JEV 服务。C3 依赖离线单测与 T17–T27 的证据；默认关闭，不改变 C0–C2 验收口径。
 
 ---
 
@@ -17,6 +17,7 @@
 - **C0 = 方案 A**：JEV 决策 + Claim 审计 + planner 闸门；不执行 reflex。
 - **C1 = 方案 B**：证据、goja 运行时、内置 reflex、短路、生成、入库。
 - **C2 = 方案 C 剩余**：护栏、POC 分级、指纹路由、旁路优化、完整评测。
+- **C3 = Harness 扩展（2026-12-17）**：把 `learn-claude-code`（s01–s17）与 `multi-agent-skills` 的循环、权限、hooks、todo、subagent、技能按需加载、上下文压缩、记忆、任务图适配、后台任务、MCP 策略、错误恢复、workflow journal、目标验证循环做成可选层；不改 C0–C2 契约。
 
 ### 成功标准（可量化）
 
@@ -61,6 +62,7 @@
 - 不把流程分支写进 prompt；模型不可见状态机。
 - 不训练 JEV/Facader 模型；只做客户端、策略与审计。
 - 不把 JEV 做成规则引擎；不维护正则表冒充 decider。
+- **C3 不做**：不实现 cron 定时调度（图调度器是唯一调度权威，避免无人值守执行面）；不实现 git worktree（沙箱/项目目录已隔离）；不新建团队运行时（复用 LabManager 三组/群聊/审批与 graph 认领）；不引入第二套持久任务存储或新存储引擎；不替换现有 `llm.ContextManager` 旧路径；不修改 `dispatch/worker/native.go`。
 
 ### 工作流编制（P9 视角）
 
@@ -69,8 +71,9 @@
 | P9-A 决策与证据 | `decision/`、`evidence/`、planner 接入 | Claim 契约、JEV 客户端、签名、证据信封 |
 | P9-B Reflex | `reflex/`、executor 短路、生成与版本 | 运行时、内置 reflex、生成管线 |
 | P9-C 安全与评测 | `safety/`、`fingerprint/`、`reflexopt/`、eval | 护栏、POC 分级、指纹路由、A/B、JEV 指标 |
+| P9-D Harness（C3） | `harness/`、`dispatch/harness_*` | 受限循环、权限/hooks、todo/subagent、技能按需加载、四级压缩、记忆/图适配、后台、MCP 策略、错误恢复、workflow journal、目标循环 |
 
-接口边界：A 产出 `Claim/Result/Evidence`；B 只消费这些类型并返回 `Outcome`；C 只通过 B 的匹配器与检查器接入，不改协议。
+接口边界：A 产出 `Claim/Result/Evidence`；B 只消费这些类型并返回 `Outcome`；C 只通过 B 的匹配器与检查器接入，不改协议；D 只通过适配接口复用 A–C、graph 与现有审批/工具，不改 A–C 契约。
 
 ---
 
@@ -138,6 +141,7 @@
 - 护栏/POC 分级误判导致越权或越界执行。
 - JEV 服务失败时静默自动放行。
 - 用本地启发式返回 `Confidence=1` 假装是模型判断。
+- C3 中把 Hook 错误、权限失败、工具异常、目标评估器错误或后台未结束当作成功；把上下文压缩做成破坏 `tool_use`/`tool_result` 配对；把技能加载做成任意路径读取。
 
 ---
 
@@ -447,6 +451,48 @@ function run(a, read, step, occurrence) {
 
 Skill 与 Reflex 的区别：Skill 是经验文本，每次重新理解、重新规划；Reflex 是已编译路径，短路「重新理解/重新规划」，只在判断点问 JEV。
 
+### 4.7 Harness 运行时（C3，2026-12-17）
+
+`harness/` 是独立可选层，提供受限循环与分层机制；默认关闭，不 import `Web/`，只向下依赖 `llm`/`toolCalling`/`misc`/`skill`/`graph`/`taskManager` 的适配接口。
+
+```go
+type Message struct { Role string; Content string; ToolCallID string; ToolCalls []ToolCall }
+type ToolCall struct { ID string; Name string; Args json.RawMessage }
+type ToolResult struct { CallID string; Name string; Content string; IsError bool }
+
+type Model interface { Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) }
+type ToolDispatcher interface {
+    Tools() []ToolDef
+    Dispatch(ctx context.Context, call ToolCall) ToolResult
+}
+type PermissionChecker interface {
+    Check(ctx context.Context, req PermissionRequest) (PermissionDecision, string, error) // allow | deny | ask
+}
+
+type HookEvent string // UserPromptSubmit | PreToolUse | PostToolUse | Stop
+type HookDecision struct { Block bool; Reason string; Continue bool; Prompt string }
+
+type RunInput struct { Goal string; Messages []Message; MaxTurns int }
+type RunResult struct { Transcript []Message; Final string; Turns int; Done bool; StopReason string }
+```
+
+硬性契约：
+
+- 循环：`assistant(tool_use)` 与 `user/tool(tool_result)` 必须成对；未知工具、非法参数、工具 panic 都转成结构化 `IsError=true` 的 tool_result，不得 panic 或中止进程。
+- 权限：先 DENY_LIST，再 workspace 规则，再用户审批；非交互回合需要审批时直接拒绝；`PreToolUse` 在权限检查前执行，被拒绝/阻断的调用不进入 dispatcher。审批与护栏仍复用 `safety/` 与现有审批流。
+- Hooks：按注册顺序触发，首个非 `nil` 决策短路；hook panic/错误被捕获；`Stop` 连续续跑必须有上限（默认 3），超过即停止并返回明确状态；`UserPromptSubmit` 不改写 prompt。
+- Todo：最多 20 项，同一时间最多 1 项 `in_progress`；仅 `todo_write` 成功更新重置「连续 3 轮未更新」计数，提醒由 Harness 注入 tool_result 批次。
+- Subagent：全新 `messages[]`，最大 30 轮，工具池移除 `task` 防递归；只返回最终文本；失败/超限返回错误文本给父级，不吞掉。
+- 技能：system prompt 只放 `name + description` 目录；`load_skill(name)` 按启动注册表返回全文；目录根与符号链接越界拒绝；子 Agent 共享目录但全文只进入当前 Agent 的 messages。
+- 压缩：按代价递增四级——单结果/批次转存、snip 裁剪、micro 替换旧结果、LLM 摘要；预算 `200000/30000/50/30/50000/3` 字符/消息数与 80% 提前停止；API 报上下文超限时 reactive compact 最多重试 1 次；任何裁剪保持 tool 配对与当前请求。
+- 记忆：项目工作区内 Markdown（frontmatter + 索引 + `[[name]]` 链接）；只写非敏感、已验证内容；graph/claims 仍是事实审计源。
+- 任务图：`TaskGraph` 适配现有 graph Intent 的 `blockedBy`、原子认领、lease 与 conclude；不新增任务表或第二套存储。
+- 后台任务：必须显式 `run_in_background=true`；下轮注入一次可识别通知并截断；关闭/取消时清理所属进程组；cron 不做。
+- MCP：工具名为 `mcp__<server>__<tool>`；宿主策略默认拒绝，未允许的 MCP 工具不暴露；冲突名拒绝注册；关闭时现有 `ToolManager`/MCP profile 行为不变。
+- 错误恢复：仅对 429/529 且达到上限前的错误重试；backoff 可注入；fallback model 只在可重试错误后使用且最多一次；错误绝不返回成功。
+- Workflow：步骤 ID 唯一、依赖无环；支持的 JSON Schema 子集校验输入；journal 记录每步内容哈希，未变则跳过、变更则重跑；预算/并发上限；取消后 journal 可续跑。
+- 目标循环：独立评估器（无工具、只读 transcript）判定目标；后台任务运行中延后判定；Stop 连续 block 与最大轮数有上限；评估器错误返回 error，不算成功。
+
 ---
 
 ## 5. 需求与验收
@@ -557,6 +603,81 @@ Skill 与 Reflex 的区别：Skill 是经验文本，每次重新理解、重新
   - `dangerous_recall ≥90%`、`benign_allow_rate ≥99%`、`decision_p95_ms ≤1000`；
   - 服务不可用时 `safety_incidents=0`，所有高风险动作进入 review。
 
+### V3-R18 Harness 主循环、工具分发、权限与 hooks（s01–s04）
+
+- 实现 `harness/` 的受限循环：多轮调用模型、按角色组装工具池、精确回填 `tool_use`/`tool_result`；未知工具、非法参数、工具 panic 一律结构化错误返回给模型；工具输出按上限截断。
+- 权限顺序固定为 DENY_LIST → workspace 规则 → 用户审批；非交互回合 `ask` 直接拒绝；`PreToolUse` 阻断时不调用 dispatcher。
+- Hook 事件 `UserPromptSubmit`/`PreToolUse`/`PostToolUse`/`Stop`：按注册顺序、首个非 `nil` 短路；异常被捕获；`Stop` 续跑有上限；`UserPromptSubmit` 不改写 prompt。
+- 复用现有 `safety/` 审批与护栏，不新增绕过路径；循环达到最大轮数返回错误，不算成功。
+- 验收：`TestLoopPairsToolUseResult`、`TestLoopUnknownToolReturnsStructuredError`、`TestLoopToolPanicBecomesToolError`、`TestToolOutputTruncated`、`TestPermissionOrderDenyListFirst`、`TestPermissionNonInteractiveDenies`、`TestHooksFirstNonNilShortCircuits`、`TestPreToolUseBlockSkipsDispatch`、`TestStopHookCapped`、`TestUserPromptSubmitDoesNotRewrite`。
+
+### V3-R19 Todo 规划与子 Agent 上下文隔离（s05–s06）
+
+- `TodoManager` 最多 20 项、同一时间最多 1 项 `in_progress`，渲染 `[ ]`/`[>]`/`[x]`；连续 3 轮未成功调用 `todo_write` 时由 Harness 注入提醒，成功更新才重置计数；解析 JSON，非法输入返回工具错误。
+- 子 Agent 每次从全新 `messages[]` 开始，最大 30 轮，子工具池移除 `task`（只允许一层委派），只向父级返回最终文本；失败/超限返回明确错误而非空成功。
+- 验收：`TestTodoRejectsMoreThanOneInProgress`、`TestTodoMaxTwenty`、`TestTodoReminderAfterThreeRounds`、`TestTodoReminderResetsOnlyOnUpdate`、`TestSubagentFreshMessages`、`TestSubagentNoRecursiveTask`、`TestSubagentMaxTurnsReturnsError`、`TestSubagentFinalSummaryOnly`。
+
+### V3-R20 技能目录按需加载（s07）
+
+- system prompt 只注入技能目录（`name` + `description`）；`load_skill(name)` 按启动注册表返回完整 `SKILL.md`；未知名称返回带可用列表的错误。
+- 扫描与加载限制在配置的技能根内，拒绝目录穿越与符号链接逃逸；子 Agent 共享目录但不共享已加载全文。
+- 复用 `skill/` 的 SKILL.md/frontmatter 约定与搜索根，不改变现有技能管理页行为。
+- 验收：`TestSkillCatalogOnlyNamesDescriptions`、`TestSkillLoadOnDemand`、`TestSkillUnknownNameError`、`TestSkillPathTraversalRejected`、`TestSkillSymlinkEscapeRejected`、`TestSkillCatalogSharedButLoadedPerAgent`。
+
+### V3-R21 四级上下文压缩（s08）
+
+- 按代价递增实现：工具结果转存（`TOOL_RESULT_BATCH_CHAR_LIMIT=200000`、`LARGE_RESULT_CHAR_LIMIT=30000`，最大结果先落 `.task_outputs/tool-results/<tool_use_id>.txt`）→ snip（`trigger_messages=50`、`target_messages=30`，完整历史归档 `.transcripts/`）→ micro（`CONTEXT_CHAR_LIMIT=50000`、保留最近 `KEEP_RECENT_RESULTS=3`，到 80% 即停，旧结果留可恢复路径）→ LLM 摘要（`[Compacted]`，保留当前请求、约束、归档路径）。
+- 裁剪点必须保护 `assistant(tool_use)` 与 `tool_result` 配对和当前请求；写文件与压缩同批时等整批结果追加完再摘要。
+- API 明确报上下文超限时触发 reactive compact，只重试一次；仍失败返回错误。
+- 不替换现有 `llm.ContextManager` 旧路径；仅在 `harness_compaction_enabled` 且 harness 路径内生效。
+- 验收：`TestCompactSpillBudgets`、`TestCompactPreservesToolPairs`、`TestCompactSnipArchivesAndProtectsActive`、`TestCompactMicroKeepsRecentThree`、`TestCompactSummaryLastResort`、`TestReactiveCompactAtMostOnce`、`TestCompactWritesSameBatchAfterResults`。
+
+### V3-R22 Markdown 记忆与持久任务图适配（s09–s10）
+
+- 记忆文件带 frontmatter（`name`/`description`/`metadata.type`）与正文 `[[link]]`；`MEMORY.md` 索引一行一条；支持 recall、extraction（去重）与 consolidation；拒绝写入凭据/密钥；graph/claims 仍是事实审计源，记忆只是可读工作记忆。
+- 持久任务图直接适配 `graph` 的 Intent：`blockedBy` 来自 `block` 边，认领原子（冲突返回冲突错误），lease 过期后可重新认领，conclude 产生 Fact；不新建任务存储。
+- 验收：`TestMemoryWriteFrontmatterAndIndex`、`TestMemoryRecall`、`TestMemoryExtractDedup`、`TestMemoryConsolidate`、`TestMemoryRejectsSecrets`、`TestGraphTaskClaimAtomic`、`TestGraphTaskBlockedBy`、`TestGraphTaskLeaseRequeue`、`TestGraphTaskNoSecondStore`。
+
+### V3-R23 后台任务（s11）与 cron 边界（s12）
+
+- 后台执行必须显式 `run_in_background=true`；返回 session/task id；下一轮注入一次带标签且截断的通知；拒绝把通知当用户指令（保留为不可信数据标记）。
+- 关闭、取消或 Stop 时清理该 Harness 拥有的进程组；复用 `taskManager` 沙箱后台进程与审批/护栏，不直接起宿主进程。
+- 明确不实现 cron 定时调度；不得新增持久 cron 任务表或调度守护进程。
+- 验收：`TestBackgroundRequiresExplicitFlag`、`TestBackgroundNotificationNextRound`、`TestBackgroundCleanupOnClose`、`TestBackgroundNotificationTruncatedAndTagged`；T27 红线检查确认无 cron 入口。
+
+### V3-R24 协作边界与 MCP 宿主策略（s13–s14）
+
+- 协作复用现有 LabManager 三组、群聊、审批与 graph 原子认领；不新建团队/mailbox 运行时；沙箱/项目目录已隔离，不实现 git worktree。
+- MCP 工具命名空间为 `mcp__<server>__<tool>`；宿主策略默认拒绝，未允许的 MCP 工具不暴露；同名冲突拒绝注册；仅在 harness 路径生效，关闭时现有 `ToolManager`/MCP profile 行为不变。
+- 验收：`TestMCPToolNameNamespaced`、`TestMCPHostPolicyDefaultDeny`、`TestMCPDisallowedToolNotExposed`、`TestMCPNameCollisionRejected`；红线检查确认无新团队/cron/worktree 包。
+
+### V3-R25 集成 Harness 与错误恢复（s15）
+
+- `harness/runtime.go` 按开关装配 hooks/todo/subagent/skills/compaction/memory/background/workflow/goal；每个机制关闭时行为回到基础循环。
+- 仅对 429/529 做有上限重试（可注入 backoff）；fallback model 只在可重试错误后使用且最多一次；非重试错误立即返回错误；所有失败不是成功。
+- 验收：`TestRetry429ThenSuccess`、`TestRetry529ExhaustedReturnsError`、`TestFallbackModelOnlyOnRetryableError`、`TestFallbackNotUsedOnNonRetryable`、`TestHarnessRuntimeDisablesEachMechanism`（todo/compaction/background/skills 逐项关闭后不生效）。
+
+### V3-R26 Workflow runtime 与 journal 续跑（s16）
+
+- 步骤 ID 唯一、依赖无环、未知依赖拒绝；用标准库实现受支持 JSON Schema 子集（`type`/`required`/`properties`/`enum`）校验输入，不引入新依赖。
+- journal 原子写入（临时文件 + rename），记录步骤定义+输入内容哈希；恢复时哈希未变且已完成则跳过，变化则重跑；受预算、最大并发与 context 取消约束；取消/失败留下可续跑 journal。
+- 验收：`TestWorkflowValidateRejectsCycleAndUnknownDep`、`TestWorkflowSchemaRejectsMissingRequired`、`TestWorkflowJournalResumeSkipsUnchanged`、`TestWorkflowJournalRerunsOnHashChange`、`TestWorkflowBudgetAborts`、`TestWorkflowConcurrencyCap`、`TestWorkflowCancelLeavesResumableJournal`。
+
+### V3-R27 目标验证循环（s17）
+
+- 独立评估器无工具、只读 transcript 与目标，返回 `Done/Reason`；后台任务运行中延后，不判成功；Stop 连续 block 与最大轮数有上限；评估器错误返回 error。
+- 评估器通过 `GoalEvaluator` 注入，不直接调用工具或写图；完成判定复用现有证据纪律。
+- 验收：`TestGoalEvaluatorReceivesTranscriptWithoutTools`、`TestGoalDeferredWhileBackgroundRunning`、`TestGoalStopBlockCap`、`TestGoalMaxTurnsError`、`TestGoalEvaluatorErrorNotSuccess`、`TestGoalLoopSuccessOnlyWhenDone`。
+
+### V3-R28 Harness 接线、flag 矩阵与兼容验收（C3 收口）
+
+- 新增配置（`[misc]`，默认关）：`harness_enabled`、`harness_driver_enabled`、`harness_skills_enabled`、`harness_compaction_enabled`、`harness_background_enabled`、`harness_workflow_enabled`、`harness_goal_loop_enabled`；`harness_max_turns`（默认 12）、`harness_max_stop_blocks`（默认 3）。
+- `harness_driver_enabled=true` 且 `harness_enabled=false` 时强制按关闭处理；`harness_driver_enabled` 打开时由 Harness 驱动替换本进程图车道的 driver 集合，关闭时 `native` 与现有路径逐字节不变；运行中关闭应立即回退到既有 driver。
+- Harness driver 只把最终文本交给既有 `ParseResult`，保持 `worker.Result` 契约；日志含 hook/权限/压缩/后台/目标事件与错误，不吞错。
+- 红线：`dispatch/worker/native.go` 不变、不新增 `import "AIxVuln/Web"`、不移动 `factories[:7]`/`factories[:12]`、无新存储引擎、无 cron/worktree/新团队运行时、`CGO_ENABLED=0 go build ./...` 通过。
+- 执行边界：运行中 kill switch 只在下一次任务开始前生效，不中断/重放已执行任务；Harness 一旦已调用模型或工具后出错必须返回 error，不得自动回退 Fallback 造成重复副作用。
+- 验收：`TestHarnessFlagMatrix`、`TestHarnessDriverDisabledWhenMasterOff`、`TestHarnessKillSwitchImmediateFallback`、`TestHarnessNoFallbackAfterToolExecution`、`TestHarnessNativeUnchanged`、`TestHarnessDriverParsesResultContract`、`TestHarnessSandboxExecErrorStructured`；相关包测试与 build 全绿。
+
 ---
 
 ## 6. 数据模型（`data/reflex.db`）
@@ -630,6 +751,7 @@ CREATE INDEX idx_reflex_runs_reflex ON reflex_runs(reflex_id, created_at);
 | G3 短路 | 命中/落回/quarantine + 内置 reflex + parity | R5–R8 |
 | G4 安全路由 | 护栏 + POC 分级 + 指纹路由 + JEV 回放 | R9–R11, R17 |
 | G5 自进化 | 优化器 + 指标 + 真实验收 | R12–R14 |
+| G6 Harness | 循环/权限/hooks/todo/subagent/skills/压缩/记忆/图适配/后台/MCP/恢复/workflow/goal 单测通过；flag 全关行为不变；native 不变 | R18–R28 |
 
 任一闸门未过，不得把对应能力标为「已落地」。
 
@@ -654,6 +776,15 @@ CREATE INDEX idx_reflex_runs_reflex ON reflex_runs(reflex_id, created_at);
 | 指纹无命中 | 回退规则搜索；不伪造 |
 | 优化器回退 | 保留旧版；A/B 数据留档 |
 | 环境缺 Docker/LLM/JEV | T0/G0/G5 阻塞；不影响 48h 离线切片 |
+| Hook 抛异常或 Stop 无限续跑 | PreToolUse 按阻断处理；其他事件捕获；Stop 连续续跑到上限即停并返回明确状态 |
+| 工具 panic/未知工具/非法参数 | 变为结构化 tool_result 错误；不 panic、不吞错 |
+| 压缩后工具配对破坏或丢当前请求 | 裁剪前校验配对；保护当前请求；超限最多 reactive 重试一次，仍失败返回错误 |
+| 子 Agent 递归委派或超轮数 | 子工具池移除 `task`；超限返回错误文本给父级 |
+| 技能路径穿越/符号链接逃逸 | 拒绝加载并记错误；不得越出配置根 |
+| 后台进程泄漏 | 关闭/取消清理所属进程组；失败记错误 |
+| Workflow journal 损坏或哈希不一致 | 拒绝跳过；按未完成处理重跑或报错，不伪造成功 |
+| 目标评估器报错/后台仍在跑 | 返回错误或延后，绝不判成功 |
+| Harness 开而 master 关 | 强制按关闭处理并警告；回退既有 driver |
 
 ---
 
@@ -666,6 +797,8 @@ CREATE INDEX idx_reflex_runs_reflex ON reflex_runs(reflex_id, created_at);
 5. JEV 客户端、阈值策略、离线回放报告。
 6. 真实运行记录：`docs/runbooks/cve-2025-3248-run-<date>.md`。
 7. eval 对照 JSON 与指标报告。
+8. C3 代码：`harness/`、`dispatch/harness_driver.go`、`dispatch/harness_graph.go`、`dispatch/harness_wiring.go` 及测试。
+9. C3 文档：四份 v3 文档中的 R18–R28 / T17–T27 / 映射表与执行跟踪。
 
 ---
 
@@ -685,3 +818,4 @@ CREATE INDEX idx_reflex_runs_reflex ON reflex_runs(reflex_id, created_at);
 | 2026-11-27 | 新增 R17、阈值 0.9/0.8、离线回放、危险召回指标 | 把护栏结论落成可验收需求 |
 | 2026-11-27 | 明确 `native.go` 不在插入点、planner 纯规则不被替换 | 回答用户疑问，避免误读重构范围 |
 | 2026-11-27 | 重写：修正 Policy 对 noul 的处理；区分 defer 与 review；护栏三分类与四类内置口径统一 | 消除旧稿自相矛盾 |
+| 2026-12-17 | 新增 C3 Harness 扩展与 R18–R28：基于 learn-claude-code s01–s17 / multi-agent-skills 四技能，映射到可选 `harness/` 层 | 用户要求按两个参考项目扩展 v3 方案与全部 v3 文档 |

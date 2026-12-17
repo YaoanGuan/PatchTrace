@@ -115,6 +115,12 @@ func runBootstrap(ctx context.Context, c graphserver.Client, d worker.Driver, p 
 		return errors.New("bootstrap: graph client and worker driver are required")
 	}
 
+	// General (lab / blackbox / source) projects have no patch diff to invert;
+	// they bootstrap a target profile and initial exploration intents instead.
+	if !isPatchOrigin(p.Origin) {
+		return runGeneralBootstrap(ctx, c, d, p, deps)
+	}
+
 	// Resolve the patch source first: a project without a diff must not leave
 	// any graph writes behind, including the reserved intent.
 	profile, err := loadPatchProfile(ctx, p.Origin)

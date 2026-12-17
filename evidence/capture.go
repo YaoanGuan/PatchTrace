@@ -48,6 +48,27 @@ func Capture(ctx context.Context, exec ExecFunc, projectID, sandboxID, command, 
 		return Record{}, fmt.Errorf("evidence: execute %q: %w", safeCommand, err)
 	}
 
+	rec, err := NewRecord(command, stdout, stderr, sandboxID, exitCode, started, ended)
+	if err != nil {
+		return Record{}, fmt.Errorf("evidence: captured record is invalid: %w", err)
+	}
+	return rec, nil
+}
+
+// NewRecord normalizes already-captured command output into the same validated,
+// redacted, truncated and hashed Record shape Capture returns. It is used by
+// callers that run commands through a background session instead of Capture.
+func NewRecord(command, stdout, stderr, sandboxID string, exitCode int, started, ended time.Time) (Record, error) {
+	if strings.TrimSpace(command) == "" {
+		return Record{}, fmt.Errorf("%w: command is required", ErrInvalid)
+	}
+	if strings.TrimSpace(sandboxID) == "" {
+		return Record{}, fmt.Errorf("%w: sandbox id is required", ErrInvalid)
+	}
+	if exitCode < 0 {
+		return Record{}, fmt.Errorf("%w: exit code must be non-negative", ErrInvalid)
+	}
+
 	command, commandRedacted := Redact(command)
 	stdout, stdoutRedacted := Redact(stdout)
 	stderr, stderrRedacted := Redact(stderr)
@@ -68,7 +89,7 @@ func Capture(ctx context.Context, exec ExecFunc, projectID, sandboxID, command, 
 		Redacted:   mergeRedactionNames(commandRedacted, stdoutRedacted, stderrRedacted),
 	}
 	if err := rec.Validate(); err != nil {
-		return Record{}, fmt.Errorf("evidence: captured record is invalid: %w", err)
+		return Record{}, fmt.Errorf("evidence: invalid record: %w", err)
 	}
 	return rec, nil
 }

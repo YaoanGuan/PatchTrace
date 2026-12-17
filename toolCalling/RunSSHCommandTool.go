@@ -62,6 +62,9 @@ func (h *RunSSHCommandTool) Execute(parameters map[string]interface{}) string {
 		return Fail("Missing 'command' parameter")
 	}
 	cmd := cmdTemp.(string)
+	if fail := guardSandboxCommand("ssh " + cmd); fail != "" {
+		return fail
+	}
 
 	hostTemp := parameters["host"]
 	if hostTemp == nil {

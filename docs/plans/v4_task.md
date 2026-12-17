@@ -86,21 +86,21 @@ docs/demo/                      # 路演脚本、清单、截图
 - Consumes: v3 的 eval JSON、`data/graph.db`、`data/reflex.db`、`data/patchintel/rules.db`。
 - Produces: 开发基线 JSON（G-demo）+ 发布基线状态（G0–G5），供 T16/T24 对照。
 
-- [ ] **Step 1: 核对 v3 G-demo**
+- [x] **Step 1: 核对 v3 G-demo**
 
 Run: `grep -n "G-demo" docs/plans/v3_todo.md`
 Expected: 48h 切片命令均有 PASS 证据；任一缺失即停，记录阻塞。
 
-- [ ] **Step 2: 跑 v3 全量相关测试**
+- [x] **Step 2: 跑 v3 全量相关测试**
 
-Run: `CGO_ENABLED=0 go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race -count=1`
-Expected: 全部 `ok`。
+Run: `CGO_ENABLED=1 go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race -count=1`
+Expected: 全部 `ok`。（`-race` 需要 cgo；生产构建仍用 `CGO_ENABLED=0`。）
 
-- [ ] **Step 3: 导出开发基线**
+- [x] **Step 3: 导出开发基线**
 
 把 eval JSON、节点/边计数、rules 行数、token 与 time-to-verdict 写入 runbook；末尾写“v4 开发基线 = <文件 hash>”。
 
-- [ ] **Step 4: 记录发布基线状态**
+- [x] **Step 4: 记录发布基线状态**
 
 在 runbook 中逐项记录 v3 G0–G5 是否已过；未过不阻塞 T1–T23 开发，但阻塞 T24 发布。
 
@@ -972,7 +972,7 @@ Expected: 每个闸门都有证据链接；缺一即停。
 
 - [ ] **Step 2: 全量测试**
 
-Run: `CGO_ENABLED=0 go test ./... -race -count=1`；`cd webui && npm run build`。
+Run: `CGO_ENABLED=1 go test ./... -race -count=1`；`cd webui && npm run build`。
 Expected: 全部 `ok`；build 成功。
 
 - [ ] **Step 3: 完整 v3 发布基线复核**

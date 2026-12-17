@@ -77,7 +77,7 @@ func TestEnsureProjectOverviewSandboxReusesExistingSandbox(t *testing.T) {
 	taskManager.SetSandbox(projectName, &dockerManager.Sandbox{ContainerId: "sandbox-overview"})
 	defer taskManager.RemoveSandbox(projectName)
 
-	pm := &ProjectManager{projectName: projectName}
+	pm := &ProjectManager{projectID: projectName, projectName: projectName}
 	if err := pm.ensureProjectOverviewSandbox(); err != nil {
 		t.Fatalf("ensureProjectOverviewSandbox returned error: %v", err)
 	}

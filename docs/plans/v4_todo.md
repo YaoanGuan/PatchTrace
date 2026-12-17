@@ -1,13 +1,13 @@
 # PatchTrace v4 执行跟踪（v4_todo）
 
-当前轮次：v4 第 0 轮（规划完成，未启动）· 2026-11-27
+当前轮次：v4 T0 已验收，下一轮 T1 · 2026-12-16
 规格：`v4_re.md`（V4-R1…R19）· 计划：`v4_task.md`（T0…T24）· 战略：`v4_方案.md`
 
 ## 0. 下一轮唯一动作
 
-**不启动 v4。当前唯一动作仍是 v3：`v3_todo.md` §0 的 T1 Step 1 —— 在 `decision/decider_test.go` / `jev_test.go` / `policy_test.go` 写下失败测试。**
+**T1 Step 1：在 `internal/offensive/contract/contract_test.go` 写下 5 个失败测试（`TestResponseRequiresEvidenceForExec`、`TestContractVersionRejected`、`TestFakeServerRoundTrip`、`TestUnknownMethodStructuredError`、`TestUnsupportedRangeMethod`），并运行验红。**
 
-v4 的下一步是 T0 Step 1：核对 v3 `G-demo` 是否有证据。`G-demo` 未过，v4 一行代码都不写。
+T0 已验收（2026-12-16）：v3 `G-demo` 8/8 已验收，全量离线测试与 v3 race 闸门全绿，基线 JSON 与 runbook 已冻结。发布前完整 v3 G0–G5 仍对 T24 生效；G0 当前阻塞，不阻塞 T1–T23。
 
 > 执行纪律：本文件状态只认命令输出。没有“本轮跑过的命令 + 原始输出”，一律记 `未开始`。
 
@@ -24,7 +24,7 @@ v4 的下一步是 T0 Step 1：核对 v3 `G-demo` 是否有证据。`G-demo` 未
 
 | Task | 阶段 | 交付 | 对应需求 | 闸门 | 状态 |
 |---|---|---|---|---|---|
-| T0 | V4-0 | 冻结 v3 基线（开发 + 发布） | R15 前置 | G0 | 未开始（等 v3 G-demo） |
+| T0 | V4-0 | 冻结 v3 基线（开发 + 发布） | R15 前置 | G0 | 已验收（开发基线；发布 G0 待 v3 T0） |
 | T1 | V4-1 | 契约 v1 + FakeServer | R2 | G1 | 未开始 |
 | T2 | V4-1 | import 边界断言 | R1 | G1 | 未开始 |
 | T3 | V4-2 | 沙箱抽取 | R3 | G2 | 未开始 |
@@ -81,16 +81,35 @@ v3 G-demo
 
 ## 5. 任务清单与证据
 
-### T0 冻结基线（等 v3 G-demo）
+### T0 冻结基线（已验收）
 
-- [ ] 核对 `v3_todo.md` G-demo 均有证据
-- [ ] v3 相关包 `go test -race` 全绿
-- [ ] 导出 eval JSON + graph/rules 计数
-- [ ] 记录完整 v3 G0–G5 状态（发布前必须全过）
-- [ ] 写 `docs/runbooks/v4-baseline-2026-11-27.md`
+- [x] 核对 `v3_todo.md` G-demo 均有证据
+- [x] v3 相关包 `go test -race` 全绿
+- [x] 导出 eval JSON + graph/rules 计数
+- [x] 记录完整 v3 G0–G5 状态（发布前必须全过）
+- [x] 写 `docs/runbooks/v4-baseline-2026-11-27.md`
 
-阻塞原因：v3 G-demo 尚未完成。
-证据：_待填_
+证据（2026-12-16）：
+
+```text
+grep -n "G-demo" docs/plans/v3_todo.md
+→ §3 8/8 演示步骤全部「已验收」
+
+go test ./... -count=1
+→ EXIT=0，全部有测试的包 ok（ProjectManager 测试 fixture 已补 projectID）
+
+CGO_ENABLED=1 go test ./graph/ ./graphserver/ ./dispatch/... ./eval/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ -race -count=1
+→ 14 个包全 ok（-race 需 cgo；v4_task.md 命令已更正）
+
+sha256sum docs/runbooks/v4-baseline-2026-11-27.json
+→ fd53ea73a9ac8530e56c89a74753508594f7dfec403fd0aef2aea3669223fc10
+```
+
+基线内容：graph nodes=410 / edges=375 / projects=13 / counters=38；rules=16；
+T15 官方全量 tokens=237,386（基线 374,949，-36.7%），到 verdict 215,891（基线 361,062，-40.2%）；
+time-to-verdict 990s（基线 603s）；2026-12-15 定向补证短路 4/5=80%、危险召回 10/10、安全事件 0。
+v3 闸门：G1–G5 通过；**G0 阻塞**（v3 T0 真实基线 runbook 未完成，仅阻塞 T24 发布）。
+工作区未提交的 v3 改动未 commit/push，来源与 dirty 状态已记录在基线 JSON。
 
 ### T1 契约 v1
 
@@ -336,7 +355,7 @@ v3 G-demo
 ### T24 发布收口
 
 - [ ] `grep` G0–G9 均有证据
-- [ ] `CGO_ENABLED=0 go test ./... -race -count=1` 全绿
+- [ ] `CGO_ENABLED=1 go test ./... -race -count=1` 全绿
 - [ ] `cd webui && npm run build` 成功
 - [ ] 完整 v3 G0–G5 复核通过
 - [ ] 路演彩排 3 次 + 录屏
@@ -360,7 +379,7 @@ v3 G-demo
 
 | 项 | 状态 | 影响 | 解除条件 |
 |---|---|---|---|
-| v3 G-demo 未过 | 阻塞 v4 全部 | T0 起全部 | v3 §3 命令输出 PASS |
+| v3 G-demo 已通过（2026-12-16） | 已解除 | — | v3 §3 8/8 已验收；v4 T0 runbook §1 |
 | 完整 v3 G0–G5 未过 | 阻塞 T24 发布 | 默认切换/对外发布 | v3 五闸门有证据 |
 | Docker/LLM | 阻塞 T16/T20/T21 真实链路 | 真实验收 | 环境可用 |
 | 路演项目无真实 finding | 阻塞 T19 录屏 | 演示数据 | T0 真实项目产出 |

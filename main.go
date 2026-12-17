@@ -7,6 +7,7 @@ import (
 	"AIxVuln/dockerManager"
 	"AIxVuln/eval"
 	"AIxVuln/graphserver"
+	"AIxVuln/labgraph"
 	"AIxVuln/misc"
 	"AIxVuln/reflex"
 	"AIxVuln/reflexopt"
@@ -125,6 +126,7 @@ func (l *graphLane) shutdown(cancel context.CancelFunc) {
 	if l == nil {
 		return
 	}
+	labgraph.Reset()
 	if l.dispatcher != nil {
 		timeout := l.shutdownTimeout
 		if timeout <= 0 {
@@ -200,6 +202,7 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 		if server != nil && dispatcher.Store() != nil {
 			server.RegisterAPIRoutes(graphserver.New(dispatcher.Store()).Register)
 		}
+		configureLabGraph(dispatcher.Store(), nil)
 		misc.Info("graph-lane", "图 API 已挂载，调度未启动（模型未配置）", nil)
 		return &graphLane{dispatcher: dispatcher}
 	}
@@ -239,6 +242,7 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 	if server != nil && dispatcher.Store() != nil {
 		server.RegisterAPIRoutes(graphserver.New(dispatcher.Store()).Register)
 	}
+	configureLabGraph(dispatcher.Store(), v3)
 	misc.Info("graph-lane", fmt.Sprintf("图调度车道已启动，配置: %s", configPath), nil)
 	done := make(chan struct{})
 	go func() {
