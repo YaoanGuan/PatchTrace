@@ -4,6 +4,8 @@ import (
 	"AIxVuln/Web"
 	"AIxVuln/decision"
 	"AIxVuln/dispatch"
+	dispatchruntime "AIxVuln/dispatch/runtime"
+	"AIxVuln/dispatch/worker"
 	"AIxVuln/dockerManager"
 	"AIxVuln/eval"
 	"AIxVuln/graphserver"
@@ -103,6 +105,9 @@ type graphLane struct {
 	// after the dispatcher has stopped, because the executor and planner hold its
 	// claim and reflex stores.
 	v3 *dispatch.V3Components
+	// harness is the optional C3 harness driver stack. Closed after the
+	// dispatcher stops so in-flight work cannot race background cleanup.
+	harness *dispatch.HarnessComponents
 	// shutdownTimeout bounds each wait. Zero means the default. It is a field
 	// so tests can prove a stuck driver cannot hang process exit.
 	shutdownTimeout time.Duration
@@ -149,6 +154,12 @@ func (l *graphLane) shutdown(cancel context.CancelFunc) {
 		if err := l.dispatcher.Close(); err != nil {
 			misc.Warn("graph-lane", fmt.Sprintf("关闭图调度车道失败: %v", err), nil)
 		}
+	}
+	if l.harness != nil {
+		if err := l.harness.Close(context.Background()); err != nil {
+			misc.Warn("graph-lane", fmt.Sprintf("关闭 Harness 组件失败: %v", err), nil)
+		}
+		l.harness = nil
 	}
 	// The v3 stores are closed only after the dispatcher has stopped: an
 	// in-flight planner or executor decision may still read them.
@@ -231,8 +242,61 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 		v3.Apply(&opts)
 	}
 
+	// C3 Harness is composed only on the scheduling path and only replaces the
+	// driver list when both master and driver flags are on. Any failure is
+	// logged and the lane keeps its existing native driver.
+	var harnessComponents *dispatch.HarnessComponents
+	harnessSettings := dispatch.LoadHarnessSettings()
+	harnessContext := func(t worker.Task) map[string]string {
+		intentID := strings.TrimSpace(t.IntentID)
+		if intentID == "" {
+			intentID = "unknown"
+		}
+		return map[string]string{
+			"graph_yaml":         "",
+			"fact_ids":           "[]",
+			"open_intents":       "[]",
+			"intent_id":          intentID,
+			"intent_description": "",
+		}
+	}
+	if harnessModel, harnessModelErr := dispatch.NewHarnessLLMModel("main_setting"); harnessModelErr != nil {
+		if harnessSettings.Enabled && harnessSettings.DriverEnabled {
+			misc.Warn("graph-lane", fmt.Sprintf("Harness 未启用，车道继续使用既有驱动: %v", harnessModelErr), nil)
+		}
+	} else {
+		var sandboxRuntime dispatchruntime.SandboxRuntime = dispatchruntime.NewDockerSandboxRuntime(dockerManager.NewDockerManager().ExecCapture, dispatch.NewTaskManagerResolver())
+		if v3 != nil && v3.Guardrail != nil {
+			sandboxRuntime = dispatch.NewGuardedSandboxRuntime(sandboxRuntime, v3.Guardrail, v3.Auditor, opts.Config.Approver)
+		}
+		nativeFallback := worker.NewNative(worker.NativeConfig{
+			Name:      "native",
+			PromptDir: "prompts/graph/default",
+			Context:   harnessContext,
+			Complete:  complete,
+		})
+		if components, harnessErr := dispatch.ComposeHarness(harnessSettings, dispatch.HarnessDeps{
+			Model:     harnessModel,
+			PromptDir: "prompts/graph/default",
+			Context:   harnessContext,
+			Runtime:   sandboxRuntime,
+			Fallback:  nativeFallback,
+			Logf: func(format string, args ...any) {
+				misc.Info("harness", fmt.Sprintf(format, args...), nil)
+			},
+		}); harnessErr != nil {
+			misc.Warn("graph-lane", fmt.Sprintf("Harness 未启用，车道继续使用既有驱动: %v", harnessErr), nil)
+		} else if components != nil {
+			harnessComponents = components
+			harnessComponents.Apply(&opts)
+		}
+	}
+
 	dispatcher, err := dispatch.StartLane(ctx, opts)
 	if err != nil {
+		if harnessComponents != nil {
+			_ = harnessComponents.Close(context.Background())
+		}
 		if v3 != nil {
 			_ = v3.Close()
 		}
@@ -251,5 +315,5 @@ func startGraphLane(ctx context.Context, server *Web.Server) *graphLane {
 			misc.Warn("graph-lane", fmt.Sprintf("图调度车道退出: %v", err), nil)
 		}
 	}()
-	return &graphLane{dispatcher: dispatcher, done: done, v3: v3}
+	return &graphLane{dispatcher: dispatcher, done: done, v3: v3, harness: harnessComponents}
 }

@@ -77,6 +77,18 @@ var allDefaults = []configDefault{
 	{Section: "misc", Key: "fingerprint_router", Value: "false"},
 	{Section: "misc", Key: "engagement_mode", Value: "validation"},
 
+	// C3 Harness flags. Every mechanism is opt-in and defaults off, so the
+	// legacy graph lane keeps its native driver and behavior unless enabled.
+	{Section: "misc", Key: "harness_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_driver_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_skills_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_compaction_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_background_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_workflow_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_goal_loop_enabled", Value: "false"},
+	{Section: "misc", Key: "harness_max_turns", Value: "12"},
+	{Section: "misc", Key: "harness_max_stop_blocks", Value: "3"},
+
 	// [skills] — local skill discovery roots
 	// Empty means "use runtime defaults": ./skills and <DATA_DIR>/skills.
 	{Section: "skills", Key: "SEARCH_PATHS", Value: ""},
