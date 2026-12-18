@@ -1,19 +1,32 @@
 # PatchTrace v3 执行跟踪（v3_todo）
 
-当前轮次：v3 C3 Harness 扩展（计划已扩展，实施未开始）· 2026-12-17
+当前轮次：v3 全部任务（T0–T27 已验收；T0/G0 真实环境证据已补齐，含 TypeSafe 官方 plan 全 review 限制说明）· 2026-12-17
 规格：`v3_re.md`（V3-R1…R28）· 计划：`v3_task.md`（T0…T27）· 阶段：`v3_方案.md`（C0=A / C1=B / C2=C 剩余 / C3=Harness）
 
 ## 0. 下一轮唯一动作
 
-**T17 Step 1：在 `harness/loop_test.go`、`harness/permission_test.go`、`harness/hooks_test.go`、`harness/tool_test.go` 写 V3-R18 的失败测试（约束循环、工具配对、权限顺序、hooks 短路与 Stop 上限）。**
+**v3 T0–T27 已全部验收（T0/G0 真实环境证据见 `docs/runbooks/cve-2025-3248-run-2026-12-17.md`）；按用户指令推进后续发布复核或 v4，不自动 commit/push。**
 
 ```bash
-go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
+docker info && go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1
 ```
 
-预期：`FAIL`（`harness` 包与相关类型/函数未定义）。把原始输出贴到 §5 T17 证据块。
+预期：Docker 可用且 C3 套件全 `ok`；G0 已由 2026-12-17 runbook 补齐，G5 见 T15 runbook；仍不得仅凭离线测试标记已落地。
 
-> 前置：v3 C0–C2 的 T1–T16 已验收；T0 仍阻塞（不影响 T17–T27 离线开发）。C3 全部开关默认关闭，不修改 `dispatch/worker/native.go`，不阻塞 v4 T1–T23 开发。
+> T0 已验收（2026-12-17）：`docker info` 可用（28.5.2+dfsg4/overlay2）；`main_setting.MODEL=deepseek-flash` 已配置；基线（decision_mode=off）真实沙箱探针产出 `f031` verdict support + `f032` confirmed rule_hit 并 `PROJECT COMPLETED`；v3 官方 TypeSafe 运行产出 7 条同签名 explore claim（`39f96b4578f51e79`）并完成，但注意官方成功判定全为 review，完成依赖 API connection reset 时既有 fallback allow；详见 runbook 与 §5 T0。
+> T27 已验收（2026-12-17）：定向 Harness 测试 PASS；harness 全包 75 项 PASS；`CGO_ENABLED=0 go build ./...` exit 0；完整 `-race` 套件全 `ok`；`TestNativeUnchanged`/`TestHarnessNativeUnchanged` PASS；无 Web import、native 无 diff。证据见 §5 T27。
+> T26 已验收（2026-12-17）：`go test ./harness/ -run TestGoal -v` 6/6 PASS；harness 全包 75 项 PASS；`CGO_ENABLED=0 go build ./...` exit 0；完整 `-race` 套件全 `ok`。证据见 §5 T26。
+> T25 已验收（2026-12-17）：定时 7/7 PASS；harness 全包 68/68 PASS；`go test ./dispatch/ -count=1` ok；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T25。
+> T24 已验收（2026-12-17）：定向 6/6 PASS（含 Runtime 4 个子机制）；harness 全包 61/61 PASS；`go test ./dispatch/ -count=1` ok；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T24。
+> T23 已验收（2026-12-17）：定向 5/5 PASS；`toolCalling` 既有 3 项 MCP 测试 PASS；harness 全包 55/55 PASS；`go test ./dispatch/ -count=1` ok；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T23。
+> T22 已验收（2026-12-17）：定向 5/5 PASS（harness 4 + dispatch 1）；harness 全包 50/50 PASS；`go test ./dispatch/ -count=1` ok；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T22。
+> T21 已验收（2026-12-17）：定向 9/9 PASS（harness 5 + dispatch 4）；harness 全包 46/46 PASS；`go test ./dispatch/ -count=1` ok；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T21。
+> T20 已验收（2026-12-17）：`go test ./harness/ -run 'Test(Compact|Reactive)' -v` 7/7 PASS；全包 41/41 PASS；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T20。
+> T19 已验收（2026-12-17）：`go test ./harness/ -run TestSkill -v` 7/7 PASS；全包 34/34 PASS；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T19。
+> T18 已验收（2026-12-17）：`go test ./harness/ -run 'Test(Todo|Subagent)' -v` 11/11 PASS；全包 27/27 PASS；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T18。
+> T17 已验收（2026-12-17）：`go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v` 13/13 PASS；全包 16/16 PASS；`CGO_ENABLED=0 go build ./...` exit 0。证据见 §5 T17。
+
+> 前置：v3 C0–C2 的 T1–T16 已验收；T0 已于 2026-12-17 补齐真实环境证据并验收。C3 全部开关默认关闭，不修改 `dispatch/worker/native.go`，不阻塞 v4 T1–T23 开发。
 > 执行纪律：本文件状态只认命令输出。没有「本轮跑过的命令 + 原始输出」，一律记 `未开始`。
 
 ## 1. 执行协议
@@ -30,7 +43,7 @@ go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
 
 | Task | 阶段 | 交付 | 对应需求 | 闸门 | 状态 |
 |---|---|---|---|---|---|
-| T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 阻塞（Docker/LLM 未确认） |
+| T0 | 基线 | CVE-2025-3248 真实跑通 | R14 前置 | G0 | 已验收（2026-12-17；官方 TypeSafe plan 全 review / fallback 限制见 runbook） |
 | T1 | C0 | `decision/` 契约 + JEV + Policy | R1/R17 | G1 | 已验收 |
 | T2 | C0 | claim 落库 + 签名 | R2 | G1 | 已验收 |
 | T4 | C0 | planner 闸门 + flag | R1/R15 | G1 | 已验收 |
@@ -47,17 +60,17 @@ go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
 | T14 | C2 | 指标 + JEV 回放 | R13/R17 | G4 | 已验收 |
 | T15 | C2 | 真实渗透验收 | R14 | G5 | 已验收（2026-12-07 官方全量：tokens/finding/safety 达标；2026-12-15 定向补证：短路 4/5=80%、危险召回 10/10） |
 | T16 | 收口 | 兼容 + 灰度 + 可观测 | R15/R16 | G1–G5 | 已验收 |
-| T17 | C3 | Harness 循环 + 工具 + 权限 + hooks | R18 | G6 | 未开始 |
-| T18 | C3 | Todo + Subagent 隔离 | R19 | G6 | 未开始 |
-| T19 | C3 | 技能目录按需加载 | R20 | G6 | 未开始 |
-| T20 | C3 | 四级上下文压缩 | R21 | G6 | 未开始 |
-| T21 | C3 | Markdown 记忆 + 图任务适配 | R22 | G6 | 未开始 |
-| T22 | C3 | 后台任务（cron 不做） | R23 | G6 | 未开始 |
-| T23 | C3 | 协作边界 + MCP 宿主策略 | R24 | G6 | 未开始 |
-| T24 | C3 | Harness 集成 + 错误恢复 | R25 | G6 | 未开始 |
-| T25 | C3 | Workflow runtime + journal | R26 | G6 | 未开始 |
-| T26 | C3 | 目标验证循环 | R27 | G6 | 未开始 |
-| T27 | C3 | Harness 接线 + flag 矩阵 + 兼容 | R28 | G6 | 未开始 |
+| T17 | C3 | Harness 循环 + 工具 + 权限 + hooks | R18 | G6 | 已验收（13 项目标测试 PASS；全包 16 项 PASS） |
+| T18 | C3 | Todo + Subagent 隔离 | R19 | G6 | 已验收（11 项测试 PASS） |
+| T19 | C3 | 技能目录按需加载 | R20 | G6 | 已验收（7 项测试 PASS） |
+| T20 | C3 | 四级上下文压缩 | R21 | G6 | 已验收（7 项测试 PASS） |
+| T21 | C3 | Markdown 记忆 + 图任务适配 | R22 | G6 | 已验收（9 项测试 PASS） |
+| T22 | C3 | 后台任务（cron 不做） | R23 | G6 | 已验收（5 项测试 PASS） |
+| T23 | C3 | 协作边界 + MCP 宿主策略 | R24 | G6 | 已验收（5 项测试 PASS） |
+| T24 | C3 | Harness 集成 + 错误恢复 | R25 | G6 | 已验收（6 项测试 PASS） |
+| T25 | C3 | Workflow runtime + journal | R26 | G6 | 已验收（7 项测试 PASS） |
+| T26 | C3 | 目标验证循环 | R27 | G6 | 已验收（6 项测试 PASS） |
+| T27 | C3 | Harness 接线 + flag 矩阵 + 兼容 | R28 | G6 | 已验收（定向 + 完整 race 套件 PASS，native 无 diff） |
 
 > Task 编号沿用 `v3_task.md`（T4 在 T3 之前执行，因为 C0 先于 C1）。
 
@@ -83,28 +96,35 @@ go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
 | 闸门 | 条件 | 过闸证据 |
 |---|---|---|
 | G-demo | 48h 切片 8 步全绿；flag 全关行为不变 | T1–T7/T16 证据 + `go build` 输出 |
-| G0 | T0 真实 CVE 跑通，产出 ≥3 组同签名 explore claim | T0 runbook + SQL 输出 |
+| G0 | T0 真实 CVE 跑通，产出 ≥3 组同签名 explore claim | 2026-12-17：`docs/runbooks/cve-2025-3248-run-2026-12-17.md`；`/root/t0-base` 基线完成（f031 support / f032 rule_hit confirmed）；`/root/t0-v3/claims-final.txt` SQL：`39f96b4578f51e79 count=7`；TypeSafe HTTP：typesafe.ai 200 / docs 200；live probe `ID=completion BOOL=true CONFIDENCE=0.9300`（限制：官方成功 plan 判定 81 条全 review，v3 完成依赖 TypeSafe reset 时既有 fallback allow；未降阈值、未伪造 claim） |
 | G1 | 四类判断 + JEV + 阈值 + claim 审计 + 签名稳定；`decision_mode=off` 时 planner 行为逐字节不变 | `go test ./decision/ ./dispatch/ -race` |
 | G2 | 证据契约 + goja 运行时权限 + 静态检查 | `go test ./evidence/ ./reflex/ -race` |
 | G3 | 命中/落回/quarantine + 3 条内置 + 生成 + 回放 parity | `go test ./reflex/... ./dispatch/ -race` |
 | G4 | 护栏 fail-closed；POC 分级；指纹无命中回退；JEV 回放指标 | `go test ./safety/ ./fingerprint/ ./decision/ -race` |
 | G5 | 优化器 + T15 真实场景达标：短路 ≥20%、tokens/finding 降 ≥25%、finding 不降、安全事件 0、危险召回 ≥90% | `go test ./reflexopt/` + T15 runbook（2026-12-07 + 2026-12-15）+ eval/回放 JSON（`data/t15/official/dangerous-replay-2026-12-15.json`） |
-| G6 | C3 Harness T17–T27 单测通过；flag 全关行为不变；native 不变；无 cron/worktree/新团队运行时/新存储 | 待 T17–T27 产出：`CGO_ENABLED=0 go build ./...` + `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1`（当前 **未开始**） |
+| G6 | C3 Harness T17–T27 单测通过；flag 全关行为不变；native 不变；无 cron/worktree/新团队运行时/新存储 | 2026-12-17：`CGO_ENABLED=0 go build ./...` exit 0；`CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1` 全部 `ok`；`TestNativeUnchanged`/`TestHarnessNativeUnchanged` PASS；`rg 'import "AIxVuln/Web"' harness dispatch` 无匹配；`git diff -- dispatch/worker/native.go` 为空（G6 单测通过；G0 见 `cve-2025-3248-run-2026-12-17.md`，G5 见 T15 runbook） |
 
 ## 5. 任务清单与证据
 
-### T0 真实基线（阻塞）
+### T0 真实基线（已验收，2026-12-17）
 
-- [ ] `docker info` 可用
-- [ ] `main_setting.MODEL` 已配置
-- [ ] CVE-2025-3248 图项目 bootstrap → reason → explore 跑通
-- [ ] SQL 计数：`patch_profile ≥1`、`exploit_idea fact ≥1`、`verdict ≥1`、`rules ≥1`
-- [ ] 导出 YAML + timeline
-- [ ] 写 `docs/runbooks/cve-2025-3248-run-<date>.md`
-- [ ] 找到 ≥3 组同签名 explore claim
+- [x] `docker info` 可用
+- [x] `main_setting.MODEL` 已配置
+- [x] CVE-2025-3248 图项目 bootstrap → reason → explore 跑通
+- [x] SQL 计数：`patch_profile ≥1`、`exploit_idea fact ≥1`、`verdict ≥1`、`rules ≥1`
+- [x] 导出 YAML + timeline
+- [x] 写 `docs/runbooks/cve-2025-3248-run-2026-12-17.md`
+- [x] 找到 ≥3 组同签名 explore claim
 
-阻塞原因：Docker daemon 与模型配置尚未确认。
-证据：_待填_
+证据（命令与真实输出见 runbook）：
+- `docker info --format ...` → `ServerVersion=28.5.2+dfsg4 Driver=overlay2 ContainersRunning=0 Containers=18`
+- `/root/t0-base/model-config.txt` → `main_setting.MODEL=deepseek-flash`、`main_setting.BASE_URL=https://api.deepseek.com`
+- 基线 `/root/t0-base`：项目 `2ea18376-9770-441b-ba91-84b754bce992` 状态 `completed`；`f030` observation（探针退出码 0，stdout 两个 marker 均 200）、`f031` verdict support（`expect_met=true`）、`f032` rule_hit `{"rule_id":5,...,"confirm_count":1,...,"confirmed":true}`；`timeline.txt` 结尾 `PROJECT COMPLETED 2026-12-18 02:53:12`
+- 基线 SQL：`patch_profile=1`、`exploit_idea=1`、`observation=20`、`verdict=5`、`rule_hit=5`；`rules` 表 5 行（rule 4/5 `confirm_count=1`）
+- v3 `/root/t0-v3`：官方 System One 项目 `3711615d-0d68-4f69-a123-d1438beaf476` 状态 `completed`；SQL：`patch_profile=1`、`exploit_idea=1`、`verdict=2`、`rule_hit=2`；`rules` rule 1/2 `confirm_count=1`；`claims-final.txt`：`signature=39f96b4578f51e79 count=7`（i002/i003/i004/i005/i008/i010/i018，均 `model=jev`、`decision=review`，Score 0.378–0.583 < 0.65）
+- TypeSafe 实测（`/root/t0-v3/typesafe-verification.txt`）：`https://typesafe.ai/ 200`、`https://docs.typesafe.ai/llms.txt 200`、`https://api.typesafe.ai/ 404`（根无路由）；官方 live probe `ID=completion BOOL=true CONFIDENCE=0.9300`
+- 导出：`/root/t0-base/export.yaml`（551 行）+ `timeline.txt`（64 行）；`/root/t0-v3/export.yaml`（467 行）+ `timeline.txt`（110 行）；sha256 见 runbook §2.1/§3.1
+- 限制（如实记录）：v3 运行时官方 TypeSafe 成功 plan 判定 81 条全 `effective=review`，0 条官方 allow；03:08:45–03:09:45 UTC 连接被重置后按既有 `dispatch/planner.go:179-189` 普通意图 fallback allow 才执行 explore 并完成。未调整阈值或伪造 claim；残留限制与复现步骤见 runbook §3.4/§4/§5。
 
 ### T1 decision 契约 + JEV + Policy
 
@@ -371,88 +391,315 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 - **保留（已定义未接线，待 T15/T0）**：无。
 - **兼容**：全部 flag 独立、默认关闭；`ComposeV3` 在全关时返回 `(nil,nil)`，`Apply`/`Close` 对 nil 安全，flag 全关时车道行为逐字节不变。
 
-### C3 扩展任务（T17–T27，全部未开始）
+### C3 扩展任务（T17–T27 已全部验收）
 
 > 计划见 `v3_task.md` 阶段 C3；每个 Task 完成后必须在本节贴真实命令与原始输出，否则保持未勾选。所有开关默认关，不实现 cron/worktree/新团队运行时。
 
-#### T17 Harness 主循环、工具分发、权限与 hooks
+#### T17 Harness 主循环、工具分发、权限与 hooks（已验收）
 
-- [ ] 写 `harness/loop_test.go`、`permission_test.go`、`hooks_test.go`、`tool_test.go` 的 V3-R18 失败测试
-- [ ] `go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v` 先 FAIL 后 PASS
-- [ ] 工具配对/panic/非法参数/截断、权限顺序、非交互拒绝、hook 短路、Stop 上限均有测试证据
+- [x] 写 `harness/loop_test.go`、`permission_test.go`、`hooks_test.go`、`tool_test.go` 的 V3-R18 失败测试
+- [x] `go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v` 先 FAIL 后 PASS
+- [x] 工具配对/panic/非法参数/截断、权限顺序、非交互拒绝、hook 短路、Stop 上限均有测试证据
 - [ ] 提交（待用户明确要求）
 
-#### T18 Todo 规划与子 Agent 上下文隔离
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
+→ FAIL [build failed]，undefined: CompletionResponse / CompletionRequest / Registry /
+  ToolDef / ToolCall / ToolResult / NewHookBus / Hook
 
-- [ ] 写 `harness/todo_test.go`、`subagent_test.go` 失败测试
-- [ ] `go test ./harness/ -run 'Test(Todo|Subagent)' -v` 先 FAIL 后 PASS
-- [ ] 证明子消息隔离、移除 `task` 防递归、超限返回错误、todo 提醒与上限
+验绿：go test ./harness/ -run 'Test(Loop|Permission|Hooks|Tool)' -v
+→ 13/13 PASS；ok AIxVuln/harness 0.012s
+
+全包：go test ./harness/ -count=1 -v
+→ 16/16 PASS；ok AIxVuln/harness 0.051s
+（含 PreToolUse 阻断、UserPromptSubmit 不改写、Stop 上限）
+
+构建：CGO_ENABLED=0 go build ./...
+→ exit 0
+```
+新增文件：`harness/types.go`、`harness/tool.go`、`harness/permission.go`、`harness/hooks.go`、`harness/loop.go`；测试 4 个文件。
+
+#### T18 Todo 规划与子 Agent 上下文隔离（已验收）
+
+- [x] 写 `harness/todo_test.go`、`subagent_test.go` 失败测试
+- [x] `go test ./harness/ -run 'Test(Todo|Subagent)' -v` 先 FAIL 后 PASS
+- [x] 证明子消息隔离、移除 `task` 防递归、超限返回错误、todo 提醒与上限
 - [ ] 提交（待用户明确要求）
 
-#### T19 技能目录按需加载
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run 'Test(Todo|Subagent)' -v
+→ FAIL [build failed]，undefined: TodoItem / NewSubagent / SubagentConfig
 
-- [ ] 写 `harness/skills_test.go` 失败测试
-- [ ] `go test ./harness/ -run TestSkill -v` 先 FAIL 后 PASS
-- [ ] 证明目录只含 name/description、按需 Load、越界/符号链接拒绝
+验绿：go test ./harness/ -run 'Test(Todo|Subagent)' -v
+→ 11/11 PASS；ok AIxVuln/harness 0.007s
+
+全包：go test ./harness/ -count=1 -v
+→ 27/27 PASS；ok AIxVuln/harness 0.014s
+
+构建：CGO_ENABLED=0 go build ./...
+→ exit 0
+```
+新增文件：`harness/todo.go`、`harness/subagent.go`；修改 `harness/loop.go`（注入 `todo_write`、3 轮提醒与提示词）；测试 2 个文件。
+
+#### T19 技能目录按需加载（已验收）
+
+- [x] 写 `harness/skills_test.go` 失败测试
+- [x] `go test ./harness/ -run TestSkill -v` 先 FAIL 后 PASS
+- [x] 证明目录只含 name/description、按需 Load、越界/符号链接拒绝
 - [ ] 提交（待用户明确要求）
 
-#### T20 四级上下文压缩
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run TestSkill -v
+→ FAIL [build failed]，undefined: NewSkillLoader
 
-- [ ] 写 `harness/compact_test.go` 失败测试
-- [ ] `go test ./harness/ -run 'Test(Compact|Reactive)' -v` 先 FAIL 后 PASS
-- [ ] 证明四 budgets、tool 配对、active request、reactive 仅一次、同批结果后压缩
+验绿：go test ./harness/ -run TestSkill -v
+→ 7/7 PASS；ok AIxVuln/harness 0.010s
+
+全包：go test ./harness/ -count=1 -v
+→ 34/34 PASS；ok AIxVuln/harness 0.016s
+
+构建：CGO_ENABLED=0 go build ./...
+→ exit 0
+```
+新增文件：`harness/skills.go`；测试：`harness/skills_test.go`（7 项：目录仅元数据、按需 Load、未知名称、路径穿越、符号链接逃逸、共享目录按 Agent 加载、缺失/不匹配 frontmatter 跳过）。
+
+#### T20 四级上下文压缩（已验收）
+
+- [x] 写 `harness/compact_test.go` 失败测试
+- [x] `go test ./harness/ -run 'Test(Compact|Reactive)' -v` 先 FAIL 后 PASS
+- [x] 证明四 budgets、tool 配对、active request、reactive 仅一次、同批结果后压缩
 - [ ] 提交（待用户明确要求）
 
-#### T21 Markdown 记忆与持久任务图适配
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run 'Test(Compact|Reactive)' -v
+→ FAIL [build failed]，undefined: NewCompactor / LoopConfig.Compactor / IsContextLimit
 
-- [ ] 写 `harness/memory_test.go`、`dispatch/harness_graph_test.go` 失败测试
-- [ ] `go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v` 先 FAIL 后 PASS
-- [ ] 证明 frontmatter/索引/recall/去重/脱敏，以及 graph CAS/block/lease/无第二存储
+验绿：go test ./harness/ -run 'Test(Compact|Reactive)' -v
+→ 7/7 PASS；ok AIxVuln/harness 0.019s
+
+全包：go test ./harness/ -count=1 -v
+→ 41/41 PASS；ok AIxVuln/harness 0.042s
+
+构建：CGO_ENABLED=0 go build ./...
+→ exit 0
+```
+新增文件：`harness/compact.go`（四级压缩、tool 配对校验、`.task_outputs`/`.transcripts` 原子写入）；修改 `harness/loop.go`（`Compactor`/`IsContextLimit` 与 reactive 单次重试）；测试：`harness/compact_test.go`（7 项）。
+
+#### T21 Markdown 记忆与持久任务图适配（已验收）
+
+- [x] 写 `harness/memory_test.go`、`dispatch/harness_graph_test.go` 失败测试
+- [x] `go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v` 先 FAIL 后 PASS
+- [x] 证明 frontmatter/索引/recall/去重/脱敏，以及 graph CAS/block/lease/无第二存储
 - [ ] 提交（待用户明确要求）
 
-#### T22 后台任务（cron 不做）
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v
+→ FAIL [build failed]，undefined: NewMemoryStore / MemoryEntry / harness.TaskGraph / GraphTaskStore
 
-- [ ] 写 `harness/background_test.go` 失败测试
-- [ ] `go test ./harness/ -run TestBackground -v` 先 FAIL 后 PASS
-- [ ] 证明显式标记、下轮一次通知、截断+untrusted 标签、Close 清理进程组
+验绿：go test ./harness/ ./dispatch/ -run 'Test(Memory|GraphTask)' -v
+→ harness 5/5 PASS；dispatch 4/4 PASS；ok AIxVuln/harness 0.010s；ok AIxVuln/dispatch 0.184s
+
+全包：go test ./harness/ -count=1 -v
+→ 46/46 PASS；ok AIxVuln/harness 0.060s
+
+全包：go test ./dispatch/ -count=1
+→ ok AIxVuln/dispatch 1.188s
+
+构建：CGO_ENABLED=0 go build ./...
+→ exit 0
+```
+新增文件：`harness/memory.go`（frontmatter/slug/密钥拒绝/Recall/Extract 去重/Consolidate 原子替换）、`harness/taskgraph.go`（`GraphTask`/`TaskGraph`）、`dispatch/harness_graph.go`（直接适配 graph Intent，无第二存储）；测试 2 个文件。
+
+#### T22 后台任务（cron 不做）（已验收）
+
+- [x] 写 `harness/background_test.go` 失败测试
+- [x] `go test ./harness/ -run TestBackground -v` 先 FAIL 后 PASS
+- [x] 证明显式标记、下轮一次通知、截断+untrusted 标签、Close 清理进程组
 - [ ] 提交（待用户明确要求）
 
-#### T23 协作边界与 MCP 宿主策略
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run TestBackground -v
+→ FAIL [build failed]，undefined: BackgroundRequest / BackgroundHandle / BackgroundOutput / NewBackgroundManager；
+  dispatch 侧 undefined: NewTaskManagerBackgroundLauncher
 
-- [ ] 写 `harness/mcp_test.go` 失败测试
-- [ ] `go test ./harness/ -run TestMCP -v` 先 FAIL 后 PASS；既有 `toolCalling` MCP 测试不受影响
-- [ ] 证明命名空间、默认拒绝、未允许不暴露、重名拒绝；无新团队/cron/worktree 包
+验绿：go test ./harness/ -run TestBackground -v
+→ 4/4 PASS：TestBackgroundRequiresExplicitFlag、TestBackgroundNotificationNextRound、
+  TestBackgroundCleanupOnClose、TestBackgroundNotificationTruncatedAndTagged
+go test ./dispatch/ -run TestBackground -v
+→ 1/1 PASS：TestBackgroundAdapterRejectsMissingSandboxAndEmptyCommand
+
+全包：go test ./harness/ -count=1 -v
+→ 50/50 PASS；ok AIxVuln/harness 0.047s
+
+全包：go test ./dispatch/ -count=1
+→ ok AIxVuln/dispatch 1.363s
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+```
+新增文件：`harness/background.go`（显式标记、owned handle 跟踪、一次性 untrusted 截断通知、幂等 Close 聚合错误）、`dispatch/harness_background.go`（仅调用既有 `taskManager` 沙箱后台 API，无 `os/exec`/cron/新存储）；测试：`harness/background_test.go`、`dispatch/harness_background_test.go`。
+
+#### T23 协作边界与 MCP 宿主策略（已验收）
+
+- [x] 写 `harness/mcp_test.go` 失败测试
+- [x] `go test ./harness/ -run TestMCP -v` 先 FAIL 后 PASS；既有 `toolCalling` MCP 测试不受影响
+- [x] 证明命名空间、默认拒绝、未允许不暴露、重名拒绝；无新团队/cron/worktree 包
 - [ ] 提交（待用户明确要求）
 
-#### T24 集成 Harness 与错误恢复
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run TestMCP -v
+→ FAIL [build failed]，undefined: MCPToolName / MCPPolicy / DenyAllMCP / AllowListMCP / NewAllowListMCP；
+  (*Registry).RegisterMCP undefined
 
-- [ ] 写 `harness/error_recovery_test.go`、`runtime_test.go` 失败测试
-- [ ] `go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime)' -v` 先 FAIL 后 PASS
-- [ ] 证明仅 429/529 重试、备用最多一次、非重试错误不 fallback、组件开关生效
+验绿：go test ./harness/ -run TestMCP -v
+→ 5/5 PASS：TestMCPToolNameNamespaced、TestMCPHostPolicyDefaultDeny、
+  TestMCPDisallowedToolNotExposed、TestMCPNameCollisionRejected、TestMCPAllowedToolDispatch
+
+既有：go test ./toolCalling/ -run TestMCP -count=1 -v
+→ 3/3 PASS；ok AIxVuln/toolCalling 0.020s
+
+全包：go test ./harness/ -count=1 -v
+→ 55/55 PASS；ok AIxVuln/harness 0.030s
+
+全包：go test ./dispatch/ -count=1
+→ ok AIxVuln/dispatch 1.014s
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+```
+新增文件：`harness/mcp.go`（`mcp__<server>__<tool>` 命名、名称字符与分隔符校验、`MCPPolicy`/`DenyAllMCP`/`AllowListMCP`、fail-closed `RegisterMCP`）；修改 `harness/tool.go`（共享 `registerLocked`，冲突不覆盖原注册）；测试：`harness/mcp_test.go`。未新增团队/cron/worktree 包，未改动 `toolCalling` MCP profile。
+
+#### T24 集成 Harness 与错误恢复（已验收）
+
+- [x] 写 `harness/error_recovery_test.go`、`runtime_test.go` 失败测试
+- [x] `go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime)' -v` 先 FAIL 后 PASS
+- [x] 证明仅 429/529 重试、备用最多一次、非重试错误不 fallback、组件开关生效
 - [ ] 提交（待用户明确要求）
 
-#### T25 Workflow runtime 与 journal 续跑
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run 'Test(Retry|Fallback|HarnessRuntime|IsRetryable)' -v
+→ FAIL [build failed]，undefined: HTTPError / RetryPolicy / RetryModel / FallbackModel / RuntimeConfig
 
-- [ ] 写 `harness/workflow_test.go` 失败测试
-- [ ] `go test ./harness/ -run TestWorkflow -v` 先 FAIL 后 PASS
-- [ ] 证明 DAG/schema 校验、同哈希跳过、变更重跑、预算/并发、取消可续跑
+验绿：同上命令
+→ 6/6 PASS（含 TestHarnessRuntimeDisablesEachMechanism 的 todo/compaction/background/skills 子项）
+
+全包：go test ./harness/ -count=1 -v
+→ 61/61 PASS；ok AIxVuln/harness 0.027s
+
+全包：go test ./dispatch/ -count=1
+→ ok AIxVuln/dispatch 1.307s
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+```
+新增文件：`harness/error_recovery.go`（`HTTPError`/`IsRetryableError`/`RetryModel`/`FallbackModel`）、`harness/runtime.go`（`RuntimeConfig`/`Runtime` 按开关剥离 disabled 机制、注入 skills 目录与 background 通知、`Close` 清理后台）；测试：`harness/error_recovery_test.go`、`harness/runtime_test.go`。
+
+#### T25 Workflow runtime 与 journal 续跑（已验收）
+
+- [x] 写 `harness/workflow_test.go` 失败测试
+- [x] `go test ./harness/ -run TestWorkflow -v` 先 FAIL 后 PASS
+- [x] 证明 DAG/schema 校验、同哈希跳过、变更重跑、预算/并发、取消可续跑
 - [ ] 提交（待用户明确要求）
 
-#### T26 目标验证循环
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run TestWorkflow -v
+→ FAIL [build failed]，undefined: Workflow / WorkflowStep / ValidateWorkflow / WorkflowRunner
 
-- [ ] 写 `harness/goal_test.go` 失败测试
-- [ ] `go test ./harness/ -run TestGoal -v` 先 FAIL 后 PASS
-- [ ] 证明评估器无工具、后台延后、Stop 上限/最大轮数、评估器错误不算成功
+验绿：go test ./harness/ -run TestWorkflow -v
+→ 7/7 PASS：TestWorkflowValidateRejectsCycleAndUnknownDep、TestWorkflowSchemaRejectsMissingRequired、
+  TestWorkflowJournalResumeSkipsUnchanged、TestWorkflowJournalRerunsOnHashChange、
+  TestWorkflowBudgetAborts、TestWorkflowConcurrencyCap、TestWorkflowCancelLeavesResumableJournal
+
+全包：go test ./harness/ -count=1 -v
+→ 68/68 PASS；ok AIxVuln/harness 0.215s
+
+全包：go test ./dispatch/ -count=1
+→ ok AIxVuln/dispatch 2.256s
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+```
+新增文件：`harness/schema.go`（标准库 JSON Schema 子集 `type`/`required`/`properties`/`enum`）、`harness/workflow.go`（DAG 校验、SHA256 步骤哈希、原子 journal、依赖/并发调度、预算与取消续跑）；测试：`harness/workflow_test.go`。
+
+#### T26 目标验证循环（已验收）
+
+- [x] 写 `harness/goal_test.go` 失败测试
+- [x] `go test ./harness/ -run TestGoal -v` 先 FAIL 后 PASS
+- [x] 证明评估器无工具、后台延后、Stop 上限/最大轮数、评估器错误不算成功
 - [ ] 提交（待用户明确要求）
 
-#### T27 Harness 接线、flag 矩阵与兼容验收
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ -run TestGoal -v
+→ FAIL [build failed]，undefined: GoalEvaluatorFunc / GoalVerdict / NewGoalRunner / GoalRunnerConfig
 
-- [ ] 写 `harness/config_test.go`、`dispatch/harness_driver_test.go`、`dispatch/harness_wiring_test.go` 失败测试
-- [ ] `go test ./harness/ ./dispatch/ -run 'TestHarness' -v` 先 FAIL 后 PASS
-- [ ] `CGO_ENABLED=0 go build ./...` exit 0
-- [ ] `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1` 全 `ok`
-- [ ] 证明 flag 矩阵、master 关闭强制关闭、kill switch、已执行工具后不回退重放、native 不变、无 `Web` import、无新存储/cron/worktree
+验绿：go test ./harness/ -run TestGoal -v
+→ 6/6 PASS：TestGoalEvaluatorReceivesTranscriptWithoutTools、TestGoalDeferredWhileBackgroundRunning、
+  TestGoalStopBlockCap、TestGoalMaxTurnsError、TestGoalEvaluatorErrorNotSuccess、TestGoalLoopSuccessOnlyWhenDone
+全包：go test ./harness/ -count=1 -v
+→ 75/75 PASS；ok AIxVuln/harness 0.098s
+
+完整套件：CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1
+→ 全部 ok（harness 1.355s、dispatch 13.773s 等）
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+```
+新增文件：`harness/goal.go`（`GoalEvaluator`/`GoalVerdict`/`GoalRunner`，Stop hook 复用 transcript、评估器无工具、后台运行中延后、Stop block 上限与评估器错误不判成功）；修改 `harness/hooks.go`（`HookInput.Goal/Transcript`）、`harness/loop.go`（Stop hook 传 Goal 与 transcript 副本）；测试：`harness/goal_test.go`。
+
+#### T27 Harness 接线、flag 矩阵与兼容验收（已验收）
+
+- [x] 写 `harness/config_test.go`、`dispatch/harness_driver_test.go`、`dispatch/harness_wiring_test.go` 失败测试
+- [x] `go test ./harness/ ./dispatch/ -run 'TestHarness' -v` 先 FAIL 后 PASS
+- [x] `CGO_ENABLED=0 go build ./...` exit 0
+- [x] `CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1` 全 `ok`
+- [x] 证明 flag 矩阵、master 关闭强制关闭、kill switch、已执行工具后不回退重放、native 不变、无 `Web` import、无新存储/cron/worktree
 - [ ] 提交（待用户明确要求）
+
+证据（2026-12-17）：
+```text
+验红：go test ./harness/ ./dispatch/ -run 'TestHarness' -v
+→ FAIL [build failed]，undefined: HarnessDeps / NewHarnessDriver / HarnessDriverConfig /
+  NewSandboxToolDispatcher / LoadHarnessSettings
+
+验绿：go test ./harness/ ./dispatch/ -run 'TestHarness' -v
+→ harness：TestHarnessConfigDefaults PASS（另 TestHarnessRuntimeDisablesEachMechanism 4 子项 PASS）
+→ dispatch：TestHarnessFlagMatrix（all_off/only_master/only_driver/all_on 4 子项）、
+  TestHarnessDriverDisabledWhenMasterOff、TestHarnessDriverParsesResultContract（accepted / accepted:false）、
+  TestHarnessKillSwitchImmediateFallback、TestHarnessNoFallbackAfterToolExecution、
+  TestHarnessSandboxExecErrorStructured、TestHarnessNativeUnchanged 全部 PASS
+
+no-fallback 验证：TestHarnessNoFallbackAfterToolExecution → PASS（工具已执行后模型出错返回 error，fallback Execute 次数 0）
+structured error 验证：TestHarnessSandboxExecErrorStructured → PASS（fake runtime 错误成为 IsError=true tool result）
+native 不变：go test ./dispatch/ -run 'TestNativeUnchanged|TestHarnessNativeUnchanged' -count=1 -v
+→ 2/2 PASS
+
+全包：go test ./harness/ -count=1 -v
+→ 75/75 PASS；ok AIxVuln/harness 0.098s
+
+构建：CGO_ENABLED=0 go build ./...
+→ BUILD_OK（exit 0）
+
+完整套件：CGO_ENABLED=1 go test ./harness/ ./dispatch/... ./graph/ ./graphserver/ ./decision/ ./evidence/ ./reflex/... ./safety/ ./fingerprint/ ./reflexopt/ ./eval/ -race -count=1
+→ 全部 ok：harness 1.355s、dispatch 13.773s、dispatch/runtime 1.029s、dispatch/tasks 3.536s、
+  dispatch/worker 1.044s、graph 4.130s、graphserver 1.888s、decision 4.476s、evidence 3.080s、
+  reflex 2.219s、reflex/builtin 1.340s、safety 1.163s、fingerprint 1.033s、reflexopt 1.279s、eval 3.480s
+
+越界检查：
+rg 'import "AIxVuln/Web"' harness dispatch → NONE
+git diff -- dispatch/worker/native.go → 空
+rg -n 'cron|worktree|team runtime|os/exec' dispatch/harness_*.go harness/goal.go harness/config_test.go → NONE
+```
+新增/修改文件：`misc/ConfigDB.go`（9 个 Harness 默认键）、`main.go`（`startGraphLane` 可选 ComposeHarness/Apply 与关闭清理）、`dispatch/harness_driver.go`（`HarnessDriverConfig`/`NewHarnessDriver`、kill switch、仅初始化失败回退、`NewHarnessLLMModel`）、`dispatch/harness_wiring.go`（`HarnessSettings`/`LoadHarnessSettings`/`HarnessDeps`/`ComposeHarness`/`Apply`/`Close`）、`dispatch/harness_tools.go`（受控 `exec` 工具、`NewGuardedSandboxRuntime`）；测试：`harness/config_test.go`、`dispatch/harness_driver_test.go`、`dispatch/harness_wiring_test.go`。
 
 ## 6. 证据模板
 
@@ -469,14 +716,15 @@ reason 提前收口竞争两轮各一次；verdict 闸门已补强——`support
 
 | 项 | 状态 | 影响 | 解除条件 |
 |---|---|---|---|
-| Docker/LLM 未确认 | 阻塞 T0/T15 | G0/G5 真实验收 | `docker info` + 模型配置输出 |
+| Docker/LLM 未确认 | 已解除（2026-12-17） | G0/G5 真实验收 | `docker info` + 模型配置输出（见 `/root/t0-base/docker-info.txt`、`model-config.txt`） |
 | TypeSafe key 过期（2026-12-15 已更新 key 并实测恢复） | 已解除 | 2026-12-15 `POST /v1/systemone` → HTTP 200，model=`jev-1.14.0`；`decision.SystemOneClient.Judge` 在线返回 2 个答案（noul、choice/allow）；T15 在线复测可继续 | 已完成（新 key 已写入 `misc.jev_api_key`，未记录密钥） |
 | goja 未入 `go.mod` | 计划内 | T5 无法启动 | T5 Step 3 添加依赖 |
-| 无真实 reflex 样本 | 风险 T8/T9 | 生成/回放只能用 fixture | T0 产出 ≥3 组同签名 claim |
+| 无真实 reflex 样本 | 已有样本（2026-12-17） | 生成/回放只能用 fixture | T0 产出 7 条同签名 explore claim（`/root/t0-v3/claims-final.txt`）；限制见 runbook §3.4 |
+| TypeSafe 间歇连接重置 | 观察项（2026-12-17） | 成功 plan 判定全 review；reset 时既有普通意图 fallback allow | 网络稳定后复跑；未降阈值/未伪造 claim（runbook §3.4） |
 | 工作区有未提交改动 | 风险 | 误提交无关文件 | 每轮只 `git add` 本 Task 文件 |
 | 48h 范围蔓延 | 风险 | 演示切片做不完 | 严格只做 §3 八步 |
 | 演示数据无真实 finding | 风险 v4 | 路演不可信 | T0 真实产出；无证据不展示 |
-| C3 Harness 尚未实现 | 计划态 | 不影响 C0–C2 与 v4 基线 | 按 T17–T27 逐项 TDD；未出证据前状态保持 `未开始` |
+| C3 Harness 离线验收完成（T17–T27）；真实环境 gate 仍待 T0/G5 | 已验收（单测） | G0/G5 真实证据未补齐前不视为完整发布 | 保留默认关闭；真实 Docker/LLM 场景按 T0 runbook 复核 |
 | C3 范围蔓延到 cron/worktree/新团队运行时 | 已拍板不做 | 增加无人值守执行面与维护成本 | 仅映射说明，不建包/不建表；T27 红线检查 |
 | Harness 开关泄漏到 native | 高风险 | 破坏一次性补全契约与 v4 基线 | T27 flag 矩阵 + kill switch + `TestNativeUnchanged`/`TestHarnessNativeUnchanged` |
 
